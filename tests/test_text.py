@@ -1,0 +1,125 @@
+from pointread.text import clean_for_speech, guess_lang, looks_like_code, split_sentences
+
+
+def texts(raw):
+    return [s.text for s in split_sentences(raw)]
+
+
+def test_basic_split():
+    assert texts("Hello there. How are you? Fine!") == ["Hello there.", "How are you?", "Fine!"]
+
+
+def test_abbreviations_do_not_split():
+    assert texts("Dr. Smith met Mr. Jones, e.g. at noon. Then left.") == [
+        "Dr. Smith met Mr. Jones, e.g. at noon.", "Then left."]
+
+
+def test_line_breaks_split_headings():
+    assert texts("Introduction\nThis is the body. More.") == ["Introduction", "This is the body.", "More."]
+
+
+def test_offsets_point_into_raw():
+    raw = "  First one.   Second one.\r\nThird"
+    for s in split_sentences(raw):
+        assert raw[s.start:s.end] == s.text
+
+
+def test_quotes_stay_with_sentence():
+    assert texts('"Where were you?" she asked. Ok.') == ['"Where were you?" she asked.', "Ok."]
+
+
+def test_clean():
+    assert clean_for_speech("See [12] https://www.example.com/a/b now") == "See example dot com now"
+    assert "for example" in clean_for_speech("Fruit, e.g. apples")
+
+
+def test_lang():
+    assert guess_lang("Le lendemain, elle est partie très tôt.") == "fr"
+    assert guess_lang("The next day she left very early.") == "en"
+
+
+def test_code():
+    assert looks_like_code("for (int i = 0; i < n; i++) { a[i] = b[i]; }")
+    assert not looks_like_code("This is a perfectly normal sentence, isn't it?")
+
+
+def test_citation_leaves_no_gap():
+    assert clean_for_speech("asked Maria [12].") == "asked Maria."
+
+
+CHROME_SAMPLE = ("The marmalade lighthouse is where this test starts.\nWhat you need\n• Two eggs\n"
+                 "• A cup of flour\n• Some milk\nSteps\n1. Mix everything.\n2. Cook it slowly.\n"
+                 "Share\nSubscribe to our newsletter\nEnjoy the result.")  # real Chrome capture
+
+
+def test_structure_from_chrome_capture():
+    sents = split_sentences(CHROME_SAMPLE)
+    read = [(s.prefix, s.text, s.kind) for s in sents if not s.skip]
+    assert read == [
+        ("", "The marmalade lighthouse is where this test starts.", "text"),
+        ("", "What you need", "heading"),
+        ("First,", "Two eggs", "item"),
+        ("Second,", "A cup of flour", "item"),
+        ("Finally,", "Some milk", "item"),
+        ("", "Steps", "heading"),
+        ("First,", "Mix everything.", "item"),
+        ("Second,", "Cook it slowly.", "item"),
+        ("", "Enjoy the result.", "text"),
+    ]
+    assert [s.text for s in sents if s.skip] == ["Share", "Subscribe to our newsletter"]
+    for s in sents:  # bullets are outside the highlighted span
+        assert CHROME_SAMPLE[s.start:s.end] == s.text
+
+
+def test_cookie_banner_and_repeated_lines_skipped():
+    raw = ("We use cookies to improve your experience. Accept or reject.\nReal text here.\n"
+           "Posted by Ann\nMore real text.\nPosted by Ann\nPosted by Ann\nThe end.")
+    kept = [s.text for s in split_sentences(raw) if not s.skip]
+    assert kept == ["Real text here.", "More real text.", "The end."]
+
+
+def test_pauses():
+    from pointread.text import pause_after
+    sents = split_sentences("Title\nOne. Two.\n• Item a\n• Item b\nLast.")
+    texts = [s.text for s in sents]
+    pauses = dict(zip(texts, (pause_after(sents, i) for i in range(len(sents)))))
+    assert pauses["Title"] > pauses["Two."] > pauses["Item a"] > pauses["One."]
+
+
+def test_list_items_in_french():
+    sents = split_sentences("Il faut :\n- deux œufs et de la farine\n- un peu de lait pour la pâte")
+    assert [s.prefix for s in sents if s.kind == "item"] == ["Premièrement,", "Deuxièmement,"]
+
+
+def langs(raw):
+    return [(s.text, s.lang) for s in split_sentences(raw)]
+
+
+def test_proper_nouns_do_not_flip_language():
+    assert guess_lang("Jean-Pierre Dubois went to the market in Paris on Monday.") == "en"
+    assert guess_lang("Michael Johnson est arrivé hier soir à la maison avec Sarah.") == "fr"
+    assert guess_lang("The Château de Versailles is near Paris, said François.") == "en"
+
+
+def test_short_lines_inherit_document_language():
+    raw = ("Introduction\nLe lendemain, elle est partie très tôt pour éviter la pluie. "
+           "Personne ne l'a vue partir ce matin-là.\nMerci\nOK")
+    assert {lang for _, lang in langs(raw)} == {"fr"}
+
+
+def test_french_sentence_inside_english_paragraph():
+    raw = ("She stopped at the door and turned around. Je ne sais pas du tout ce que tu veux dire. "
+           "Then she left without another word.")
+    assert [lang for _, lang in langs(raw)] == ["en", "fr", "en"]
+
+
+def test_numbered_roman_heading_stays_whole():
+    sents = split_sentences("History\nII. Decline\nAfter the war, things changed a lot.")
+    assert [(s.text, s.kind) for s in sents] == [
+        ("History", "heading"), ("II. Decline", "heading"), ("After the war, things changed a lot.", "text")]
+
+
+def test_heading_takes_language_of_next_paragraph():
+    raw = ("The tower is old and nobody visits it anymore these days.\nLe phare de la Marmelade\n"
+           "Situé sur la côte nord de l'île, le phare a été construit au XIXe siècle.")
+    assert [s.lang for s in split_sentences(raw)] == ["en", "fr", "fr"]

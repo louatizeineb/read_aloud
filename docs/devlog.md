@@ -1,0 +1,129 @@
+# Devlog
+
+## Mon 30 Nov 2026 (resuming after Day 1)
+- Found that Thursday's dependency install had stopped partway: kokoro, spacy and
+  transformers were missing, so the app had never run.
+- `pyproject.toml`: added a build-system and `packages = ["readaloud"]` so
+  `pip install -e .[dev]` works (setuptools refused because `spikes/` looked like a package).
+- TTS probe on the CPU build of torch: RTF ≈ 1.0 for English and 1.8 for French. That is too slow, so
+  switching to the CUDA build (cu128) for the RTX 4060.
+- text.py fixes: no split after `?"` when the next word is lowercase
+  (`"Where were you?" asked Maria`), and citation removal no longer leaves `Maria .`.
+- CUDA torch 2.11.0+cu128 installed. RTF is now 0.03–0.05 for English and 0.20 for French on the RTX 4060.
+- App smoke test: starts with no errors, and the voice is ready on cuda in 9.6 s. HTTP client loggers
+  are silenced below WARNING so `--debug` stays readable.
+- Not yet done: the hands-on test (hold Ctrl over a paragraph in Edge or Chrome).
+
+### Day 2 work (same day)
+- New `spikes/compat_probe.py`: opens `spikes/compat/sample.*` in each app, finds a
+  marker sentence through UIA and runs the real capture path there. Results in
+  `docs/compat.md`.
+- **Bug fixed (capture.py):** in Chrome, Edge and Opera every paragraph has its own
+  TextPattern, so reading stopped at the end of the first paragraph. `_text_pattern_ancestor` now
+  prefers the outermost Document with TextPattern. Chrome and Opera now read to the end of the page.
+- Works: Chrome, Opera, Word, Notepad (and Edge before/after, by the same logic). Partial: PDF in
+  Edge (text but no boxes). No: PDF in Chrome, VS Code editor (needs
+  screen-reader mode). Chat and mail apps are left for a manual check with `capture_probe.py`.
+- `spikes/latency_probe.py`: first-sentence synthesis on the GPU is 67 ms for 6 words, 169 ms for 25 words
+  and 372 ms for 55 words. Adding capture (8–80 ms), first sound stays under 600 ms. The first French sentence
+  cost an extra ~590 ms to load the pipeline, so app.py now warms up French at startup.
+- Watch out: Edge sometimes ignores `--user-data-dir` and opens in the running profile.
+
+### Day 3 work (same day): highlight precision
+- Display here is a single 1920×1080 monitor at **125%**, the target setting. Qt runs
+  per-monitor DPI aware with scaling off, so Qt pixels = physical pixels = UIA pixels.
+- `overlay.py`: one overlay window **per monitor** instead of one spanning all of them
+  (a spanning window gets resized by Windows when monitors have different scaling).
+  Also sets WS_EX_TRANSPARENT | NOACTIVATE | TOOLWINDOW explicitly on top of Qt's flags.
+- `capture.py`: boxes are clipped to the visible document area (`clip_rects`) and are empty
+  while the window is minimized. The cached text cursor now also moves backwards, so
+  re-queries cost 2–7 ms instead of walking from the start of the page.
+- `app.py`: sentence and word boxes are re-queried together on every word change and at least
+  every 250 ms, so they follow scrolling and vanish/return with the text.
+- `tts.py`: `estimate_words` spreads French audio across words by character count, skipping
+  leading/trailing silence and adding time after punctuation. French now has word highlight.
+- New `spikes/highlight_check.py` (Chrome and `word`): grabs the screen with the overlay
+  drawn and checks pixels, focus, click-through, Alt+Tab styles, scrolling, minimizing.
+  **13/13 in Chrome (3 runs) and 13/13 in Word at 125%.**
+- Note: Chrome updates accessibility positions up to ~1 s after a smooth scroll; the
+  250 ms re-query catches up on its own.
+- Not tested: 100% / 150% scaling and a second monitor (none attached). Run
+  `highlight_check.py` after changing the scaling in Settings → Display.
+
+### Day 4 work (same day): reading quality
+- Probed Kokoro's G2P first. misaki (English) already reads money, %, decimals,
+  ordinals, years, decades and acronyms (NASA as a word, FBI / N.A.S.A. spelled).
+  It gets times (10:00 → "ten zero zero"), ISO dates, units, Roman numerals, paths,
+  "Nov", "2 March" and long ALL-CAPS names wrong. espeak (French) misreads 2e, XIXe, 9h30, 30/11/2026, °C, "Louis XIV".
+- New `readaloud/normalize.py` (EN + FR) for exactly those cases, called from
+  `clean_for_speech`. Context rules: "St. Paul" → Saint / "Main St." → Street,
+  "Dr. Smith" → Doctor / "Elm Dr." → Drive, "a 4 kW array" → kilowatt (singular).
+- `text.py` structure pass: list bullets/numbers are stripped from the highlighted
+  span and read as "First, … Second, … Finally, …" (FR: Premièrement…Enfin);
+  headings detected; clutter skipped (denylist, cookie banners, short lines
+  repeated 3+ times). Pauses: heading 0.65 s, list item 0.35 s, paragraph 0.45 s,
+  sentence 0.15 s. Checked against a real Chrome capture: Chrome does include "•" and "1.".
+- Language: lingua (EN/FR, low-accuracy mode) with proper nouns and acronyms masked.
+  A paragraph decides when it's clear; short lines take the next paragraph's language;
+  a single sentence only switches at 90%+ confidence.
+- `tests/torture.txt` (20 paragraphs: encyclopedia, novel, news, recipe, French article) +
+  `spikes/torture_render.py` → `out/torture.wav` (4.4 min). The printed spoken text reads
+  correctly, and a listen-through on 30 Nov found no wrong readings. Day 4 "done when" met.
+- Tests: 77 passing.
+
+### Day 5 work (same day): settings, voices, OCR fallback
+- `readaloud/settings.py`: `%APPDATA%\ReadAloud\settings.json` with voice per language,
+  speed, hotkey (Ctrl / Right Ctrl / Alt), highlight colours (RRGGBBAA), custom blend,
+  OCR on/off. Bad values fall back to defaults, a corrupt file is moved to
+  `settings.broken.json`, saves are atomic. Nothing is written until something changes.
+- Tray menu rebuilt on top of it: English/French voice (clicking one plays a sample
+  sentence), Custom blend (voice A, voice B, mix 25/50/75%, "Hear the blend"), Speed,
+  Hotkey (switches live: `CtrlGestures.set_hotkey`), Highlight colours (Amber, Blue, Green, Pink),
+  OCR toggle, Open settings file.
+- Voice blend: `weight·A + (1−weight)·B` voice tensors, which Kokoro accepts directly; cached per mix.
+- **Restart check:** a real `App` changed 6 settings through the tray handlers, quit;
+  a second process loaded all 6, and the hotkey listener was on Right Ctrl. (APPDATA pointed at a scratch folder.)
+- `readaloud/ocr.py`: GDI capture (leaves out our layered overlay) → Windows.Media.Ocr
+  (`winrt-*` packages; `winsdk` is archived) → lines grouped into paragraphs → word boxes on screen.
+  Mixed pages: paragraphs in the other language (EN/FR) are re-read with that engine, so
+  French keeps its accents. Installed OCR languages here: ar-SA, en-US, fr-FR.
+- `capture.py`: no TextPattern (or empty text) over a big area (≥200×100) → OCR; small
+  controls still read their name. OCR targets get word/line boxes (`merge_line_rects`).
+- `spikes/ocr_check.py`: **14/14** on a PDF in Chrome and a PNG of text. Reads from the right paragraph to the end,
+  "très tôt pour éviter" intact, word box = OCR box, one box per line. read_from_point takes 200–380 ms.
+- Bugs found on the way: GDI handles truncated without ctypes argtypes (64-bit);
+  merging word boxes broke when word tops differed by 1 px; Chrome now titles a PDF window
+  with the PDF's own title, and the window can open minimized.
+- Skipped: the optional Chatterbox "storyteller" voice comparison (time-boxed extra).
+- Limits: OCR boxes come from a screenshot, so they don't follow scrolling. Hover over
+  an OCR-only app highlights the whole area, not the paragraph.
+- Tests: 90 passing.
+
+### Day 6 work (same day): robustness and packaging
+- **Single instance:** a QLocalServer per Windows user. A second launch shows a tray
+  message and exits (about 1 s). `--quit` asks the running instance to quit cleanly.
+- **Start at login:** tray toggle that creates/removes a Startup-folder shortcut
+  (`readaloud/startup.py`, via WScript.Shell; pythonw from source, the exe when frozen).
+- **Clean quit:** `_shutdown` on `aboutToQuit` (also covers logoff) stops hooks, audio,
+  timers, tray and the socket.
+- **UIA watchdog:** a job past its timeout (2 s; 8 s for reads that may OCR) is abandoned,
+  a new UIA thread starts, and abandoned/queued callbacks get None so no flag waits forever.
+  Tested in `tests/test_watchdog.py`.
+- **Exceptions:** `sys.excepthook` + `threading.excepthook` log everything. Without the hook,
+  PyQt6 aborts the whole app on an exception in a slot. It caught a real bug right away
+  (a missing method), logged instead of crashing.
+- **Media key:** Play/Pause toggles pause while reading (not suppressed, so music players still get it).
+- **First run:** missing model files are downloaded before loading, with progress in the tray
+  tooltip and status line plus a balloon. Tested in the exe with an empty cache: 314 MB, ready in 47 s.
+- `scripts/setup.ps1`: Python 3.10–3.12 → venv → CUDA or CPU torch (nvidia-smi) → deps →
+  spaCy `en_core_web_sm` (misaki downloaded it silently before) → voice model → launch.
+  Tested from scratch into a new venv: works, CUDA detected. Note: the first try failed because of the
+  260-character path limit in a very long scratch folder, so the script now warns about long paths.
+- `scripts/build.ps1` + `scripts/launcher.py`: PyInstaller onedir, `dist\ReadAloud\ReadAloud.exe`,
+  4.5 GB with CUDA torch. The launcher redirects stdout/stderr (None in a windowed build).
+  The exe starts, speaks on CUDA, handles the second launch and `--quit`, and has an empty error log.
+  The very first launch took 78 s (DLL scanning); later ones load torch in ~4 s.
+- Since the build: `hf_xet` added to the bundle (the exe fell back to plain HTTP), the
+  symlink warning silenced, and `$args` renamed in build.ps1. **Not rebuilt since.**
+- Not done: testing on a fresh Windows user account (needs an account created by you).
+- Tests: 93 passing.

@@ -1,0 +1,113 @@
+"""User settings, stored at %APPDATA%\\PointRead\\settings.json.
+
+Unknown keys are ignored and bad values fall back to defaults, so a hand-edited
+or older file never stops the app from starting. Saves are atomic (write to a
+temp file, then replace).
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+from dataclasses import asdict, dataclass, field, fields
+from pathlib import Path
+
+log = logging.getLogger(__name__)
+
+HOTKEYS = ("ctrl", "right_ctrl", "alt")
+SPEEDS = (0.8, 0.9, 1.0, 1.1, 1.25, 1.5)
+CUSTOM = "custom"  # voice name meaning "the blend in custom_blend"
+
+DEFAULT_COLORS = {
+    "hover": "#5A96FF2D",     # RRGGBBAA
+    "sentence": "#FFCD3C46",
+    "word": "#FF96006E",
+}
+
+
+def settings_path() -> Path:
+    base = os.environ.get("APPDATA") or str(Path.home())
+    return Path(base) / "PointRead" / "settings.json"
+
+
+@dataclass
+class Settings:
+    voice_en: str = "af_heart"
+    voice_fr: str = "ff_siwis"
+    speed: float = 1.0
+    hotkey: str = "ctrl"
+    colors: dict = field(default_factory=lambda: dict(DEFAULT_COLORS))
+    # Kokoro can average voices: weight * a + (1 - weight) * b
+    custom_blend: dict = field(default_factory=lambda: {"a": "af_heart", "b": "af_bella", "weight": 0.5})
+    ocr_fallback: bool = True
+
+    # -- persistence ----------------------------------------------------------
+    @classmethod
+    def load(cls, path: Path | None = None) -> "Settings":
+        path = path or settings_path()
+        s = cls()
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return s
+        except Exception as e:
+            log.warning("settings file unreadable (%s); using defaults", e)
+            try:
+                path.replace(path.with_suffix(".broken.json"))  # keep it for the user to inspect
+            except OSError:
+                pass
+            return s
+        if not isinstance(data, dict):
+            return s
+        known = {f.name for f in fields(cls)}
+        for k, v in data.items():
+            if k in known:
+                setattr(s, k, v)
+        s._validate()
+        return s
+
+    def save(self, path: Path | None = None) -> None:
+        path = path or settings_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+
+    # -- validation -------------------------------------------------------------
+    def _validate(self) -> None:
+        d = Settings()
+        if not isinstance(self.voice_en, str) or not re.fullmatch(r"[a-z]{2}_\w+|custom", self.voice_en):
+            self.voice_en = d.voice_en
+        if not isinstance(self.voice_fr, str) or not re.fullmatch(r"[a-z]{2}_\w+", self.voice_fr):
+            self.voice_fr = d.voice_fr
+        try:
+            self.speed = min(2.0, max(0.5, float(self.speed)))
+        except (TypeError, ValueError):
+            self.speed = d.speed
+        if self.hotkey not in HOTKEYS:
+            self.hotkey = d.hotkey
+        colors = dict(DEFAULT_COLORS)
+        if isinstance(self.colors, dict):
+            for k, v in self.colors.items():
+                if k in colors and isinstance(v, str) and re.fullmatch(r"#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?", v):
+                    colors[k] = v
+        self.colors = colors
+        b = self.custom_blend if isinstance(self.custom_blend, dict) else {}
+        blend = dict(d.custom_blend)
+        for k in ("a", "b"):
+            if isinstance(b.get(k), str) and re.fullmatch(r"[a-z]{2}_\w+", b[k]):
+                blend[k] = b[k]
+        try:
+            blend["weight"] = min(1.0, max(0.0, float(b.get("weight", 0.5))))
+        except (TypeError, ValueError):
+            pass
+        self.custom_blend = blend
+        self.ocr_fallback = bool(self.ocr_fallback)
+
+
+def rgba(hex_color: str) -> tuple[int, int, int, int]:
+    h = hex_color.lstrip("#")
+    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    a = int(h[6:8], 16) if len(h) == 8 else 255
+    return r, g, b, a

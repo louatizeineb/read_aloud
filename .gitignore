@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+out/
+dist/
+build/
+*.egg-info/
+models/
+*.wav
+install*.log
+# files the spikes regenerate
+spikes/compat/long.html
+spikes/compat/long.rtf
+spikes/compat/sample.png
+*.spec
