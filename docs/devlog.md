@@ -127,3 +127,20 @@
   symlink warning silenced, and `$args` renamed in build.ps1. **Not rebuilt since.**
 - Not done: testing on a fresh Windows user account (needs an account created by you).
 - Tests: 93 passing.
+
+### Day 7 (same day): release
+- **Name: PointRead** (free on PyPI; 8 GitHub repos use the name). "Read Aloud" clashed with
+  Edge's built-in feature and a popular Chrome extension. Package `readaloud` → `pointread`,
+  folders `%APPDATA%\PointRead` / `%LOCALAPPDATA%\PointRead`, exe `PointRead.exe`.
+  Trademark search not done (EUIPO/USPTO).
+- **License: GPL-3.0-or-later.** Audit from package metadata: PyQt6 GPL-3.0-only,
+  espeak-ng and phonemizer GPL-3.0+, the rest permissive or LGPL (`docs/THIRD_PARTY.md`).
+  LICENSE is the verbatim GPL-3.0 text shipped with PyQt6.
+- README rewritten (gestures, what it reads, install, voices, how it works,
+  limitations, roadmap); CONTRIBUTING.md; release notes in `docs/release-notes/v0.1.0.md`.
+- CI: `.github/workflows/ci.yml` (first run on GitHub: success), pytest on windows-latest for Python 3.10/3.11/3.12 with
+  only the light dependencies (no torch/Kokoro). The same recipe passed 93/93 locally in a fresh venv.
+- Git: repo initialised, one commit (the earlier days had no repo), annotated tag
+  `v0.1.0`; pushed to github.com/louatizeineb/read_aloud. Commits use the GitHub noreply address.
+- Left for the owner: demo GIF (placeholder in the README), publishing the GitHub
+  Release from the tag, posting on r/software, r/accessibility and Show HN.
