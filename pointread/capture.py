@@ -13,8 +13,10 @@ Strategy:
 """
 from __future__ import annotations
 
+import bisect
 import ctypes
 import logging
+import re
 from dataclasses import dataclass, field
 
 import uiautomation as auto
@@ -47,6 +49,8 @@ class Target:
     lang: str | None = None                                 # language hint (OCR engine)
     _cursor: object | None = field(default=None, repr=False)
     _cursor_off: int = 0
+    _marks: list = field(default_factory=list, repr=False)   # [(offset, degenerate range)] found by search
+    corrections: int = 0                                     # positions fixed by checking
 
     def rects(self, start: int, end: int) -> list[Rect]:
         """Screen rectangles of text[start:end], clipped to the visible part of
@@ -60,15 +64,87 @@ class Target:
         if self.base is None:
             return [self.block_rect] if self.block_rect else []
         try:
-            r = self._range_at(start)
-            r.MoveEndpointByRange(auto.TextPatternRangeEndpoint.End, r,
-                                  auto.TextPatternRangeEndpoint.Start, waitTime=W)
-            r.MoveEndpointByUnit(auto.TextPatternRangeEndpoint.End, auto.TextUnit.Character,
-                                 end - start, waitTime=W)
+            r = self._locate(start, end)
             return clip_rects(_rects(r), self._visible_box())
         except Exception as e:  # provider went away, page navigated, ...
             log.debug("rects failed: %s", e)
             return []
+
+    # -- count, then check -----------------------------------------------------------
+    # Positions are found by moving a text cursor N characters, which matches the
+    # captured text exactly on a static page (measured in Chrome, spikes/drift_check.py).
+    # But live pages change while being read (ads, lazy images, counters): text
+    # inserted above shifts every later position. So each position is checked by
+    # reading the characters actually there; on a mismatch the expected text is
+    # looked up nearby and the correction is remembered ("marks") for what follows.
+
+    def _locate(self, start: int, end: int):
+        cur = self._checked_cursor(start)
+        r = cur.Clone()
+        r.MoveEndpointByUnit(auto.TextPatternRangeEndpoint.End, auto.TextUnit.Character, end - start, waitTime=W)
+        return r
+
+    def _checked_cursor(self, start: int):
+        off, mark = self._mark_before(start)
+        cur = mark.Clone()
+        if start != off:
+            cur.Move(auto.TextUnit.Character, start - off, waitTime=W)
+        expect = _probe_key(self.text[start:start + 24])
+        if not expect or _text_at(cur, len(expect) + 2).startswith(expect):
+            if expect:
+                self._add_mark(start, cur)
+            return cur
+        fixed = _relocate(cur, expect)
+        if fixed is not None:
+            self.corrections += 1
+            log.debug("highlight position corrected at offset %d", start)
+            self._add_mark(start, fixed)
+            return fixed
+        return cur
+
+    def _mark_before(self, at: int):
+        if not self._marks:
+            self._marks = [(0, _collapsed(self.base.Clone()))]
+        i = bisect.bisect_right([m[0] for m in self._marks], at) - 1
+        return self._marks[max(i, 0)]
+
+    def _add_mark(self, off: int, rng) -> None:
+        offs = [m[0] for m in self._marks]
+        i = bisect.bisect_left(offs, off)
+        if i < len(offs) and offs[i] == off:
+            self._marks[i] = (off, _collapsed(rng.Clone()))
+            return
+        self._marks.insert(i, (off, _collapsed(rng.Clone())))
+        if len(self._marks) > 400:
+            del self._marks[1:200]
+
+    def is_shown(self, rects: list[Rect]) -> bool:
+        """Is this text really on screen at `rects`? Hit-tests the centre of the
+        first box and checks it belongs to the document being read. Catches a
+        background browser tab (Chrome keeps reporting boxes for it, at wrong
+        positions, and doesn't flag it off-screen) and other windows covering it."""
+        if not rects:
+            return False
+        l, t, r, b = rects[0]
+        try:
+            hit = auto.ControlFromPoint((l + r) // 2, (t + b) // 2)
+        except Exception:
+            return True   # can't tell: don't hide
+        if hit is None:
+            return False
+        if self.owner is None:   # OCR / fallback: same top-level window is enough
+            return not self.hwnd or _top_hwnd(hit) == self.hwnd
+        c = hit
+        for _ in range(30):
+            if c is None:
+                return False
+            try:
+                if auto.ControlsAreSame(c, self.owner):
+                    return True
+                c = c.GetParentControl()
+            except Exception:
+                return True
+        return False
 
     def _visible_box(self) -> Rect | None:
         if self.owner is None:
@@ -92,6 +168,46 @@ class Target:
             moved = self._cursor.Move(auto.TextUnit.Character, delta, waitTime=W)
             self._cursor_off += moved if isinstance(moved, int) else delta
         return self._cursor.Clone()
+
+
+def _probe_key(t: str) -> str:
+    """The first few visible characters of `t` (no line breaks or placeholders), used
+    to check that a cursor sits where we think it does."""
+    t = re.sub(r"[\r\n￼­​]", "", t).lstrip()
+    return t[:8]
+
+
+def _text_at(cur, n: int) -> str:
+    probe = cur.Clone()
+    probe.MoveEndpointByUnit(auto.TextPatternRangeEndpoint.End, auto.TextUnit.Character, n, waitTime=W)
+    return _probe_key(probe.GetText(n + 8) or "") if n else ""
+
+
+def _relocate(cur, expect: str, reach: int = 400):
+    """Find `expect` near `cur` and return a cursor at it (the occurrence closest
+    to where we expected it), or None."""
+    span = cur.Clone()
+    back = -(span.MoveEndpointByUnit(auto.TextPatternRangeEndpoint.Start, auto.TextUnit.Character, -reach,
+                                     waitTime=W) or 0)
+    span.MoveEndpointByUnit(auto.TextPatternRangeEndpoint.End, auto.TextUnit.Character, reach + 30, waitTime=W)
+    chunk = span.GetText(2 * reach + 200) or ""
+    hits, i = [], chunk.find(expect)
+    while i >= 0:
+        hits.append(i)
+        i = chunk.find(expect, i + 1)
+    for i in sorted(hits, key=lambda h: abs(h - back)):
+        for nudge in (0, -1, 1, -2, 2):   # chunk indices can be off by one around line breaks
+            c = cur.Clone()
+            c.Move(auto.TextUnit.Character, i - back + nudge, waitTime=W)
+            if _text_at(c, len(expect) + 2).startswith(expect):
+                return c
+    return None
+
+
+def _collapsed(rng):
+    rng.MoveEndpointByRange(auto.TextPatternRangeEndpoint.End, rng,
+                            auto.TextPatternRangeEndpoint.Start, waitTime=W)
+    return rng
 
 
 def clip_rects(rects: list[Rect], box: Rect | None) -> list[Rect]:
@@ -127,7 +243,9 @@ def _top_hwnd(ctrl) -> int:
 def _rects(text_range) -> list[Rect]:
     out = []
     for r in text_range.GetBoundingRectangles() or []:
-        if r.right > r.left and r.bottom > r.top:
+        # > 2 px wide: a range starting at a line break also reports a 1 px sliver at the
+        # end of the previous line, which would draw a stray blob there
+        if r.right - r.left > 2 and r.bottom > r.top:
             out.append((r.left, r.top, r.right, r.bottom))
     return out
 
@@ -166,8 +284,46 @@ def _app_name(ctrl) -> str:
         return ""
 
 
+LOOK_BACK, LOOK_AHEAD = 1500, 800  # characters read around the pointer to find its sentence
+
+
+def _collapse(rng):
+    rng.MoveEndpointByRange(auto.TextPatternRangeEndpoint.End, rng,
+                            auto.TextPatternRangeEndpoint.Start, waitTime=W)
+    return rng
+
+
+def sentence_at(pattern, x: int, y: int):
+    """(degenerate range at the start of the sentence under (x, y), its length).
+
+    Doesn't trust the app's own "paragraph" unit: Edge's PDF viewer and many
+    web pages expand it to a huge block or the whole page, so reading started
+    at the top. Instead we read the text around the pointer and find the
+    sentence with our own splitter, the same one that splits what gets read.
+    """
+    from .text import split_sentences
+    pt = _collapse(pattern.RangeFromPoint(x, y))
+    back = pt.Clone()
+    back.MoveEndpointByUnit(auto.TextPatternRangeEndpoint.Start, auto.TextUnit.Character, -LOOK_BACK, waitTime=W)
+    before = back.GetText(LOOK_BACK + 50)
+    ahead = pt.Clone()
+    ahead.MoveEndpointByUnit(auto.TextPatternRangeEndpoint.End, auto.TextUnit.Character, LOOK_AHEAD, waitTime=W)
+    after = ahead.GetText(LOOK_AHEAD + 50)
+    window, k = before + after, len(before)
+    sents = split_sentences(window, analyze=False)
+    hit = next((s for s in sents if s.end > k), None)   # the sentence under the pointer, or the next one
+    if hit is None:
+        return pt, 0
+    start = pt.Clone()
+    if hit.start != k:
+        # move from the pointer, not from the window start: shorter distance, less drift
+        start.Move(auto.TextUnit.Character, hit.start - k, waitTime=W)
+    return start, hit.end - hit.start
+
+
 def paragraph_at(x: int, y: int) -> list[Rect]:
-    """Rectangles of the paragraph under (x, y), for the hover highlight."""
+    """Rectangles of the sentence under (x, y), for the hover highlight: what
+    lights up is exactly where reading will start."""
     ctrl = auto.ControlFromPoint(x, y)
     if ctrl is None:
         return []
@@ -176,16 +332,24 @@ def paragraph_at(x: int, y: int) -> list[Rect]:
         r = ctrl.BoundingRectangle
         return [(r.left, r.top, r.right, r.bottom)] if _readable_name(ctrl) else []
     try:
-        rng = pattern.RangeFromPoint(x, y)
-        rng.ExpandToEnclosingUnit(auto.TextUnit.Paragraph, waitTime=W)
-        return _rects(rng)
+        start, n = sentence_at(pattern, x, y)
+        start.MoveEndpointByUnit(auto.TextPatternRangeEndpoint.End, auto.TextUnit.Character, n, waitTime=W)
+        return clip_rects(_rects(start), _box(owner))
     except Exception as e:
         log.debug("paragraph_at failed: %s", e)
         return []
 
 
+def _box(ctrl) -> Rect | None:
+    try:
+        r = ctrl.BoundingRectangle
+        return (r.left, r.top, r.right, r.bottom)
+    except Exception:
+        return None
+
+
 def read_from_point(x: int, y: int, max_chars: int = 30_000, ocr: bool = True) -> Target | None:
-    """Text from the paragraph under (x, y) to the end of the document."""
+    """Text from the sentence under (x, y) to the end of the document."""
     ctrl = auto.ControlFromPoint(x, y)
     if ctrl is None:
         return None
@@ -193,8 +357,7 @@ def read_from_point(x: int, y: int, max_chars: int = 30_000, ocr: bool = True) -
     if pattern is None:
         return _no_text(ctrl, x, y, ocr)
     try:
-        rng = pattern.RangeFromPoint(x, y)
-        rng.ExpandToEnclosingUnit(auto.TextUnit.Paragraph, waitTime=W)
+        rng, _ = sentence_at(pattern, x, y)
         rng.MoveEndpointByRange(auto.TextPatternRangeEndpoint.End, pattern.DocumentRange,
                                 auto.TextPatternRangeEndpoint.End, waitTime=W)
         text = rng.GetText(max_chars)
@@ -301,8 +464,25 @@ def read_ocr(region: Rect, x: int, y: int, from_top: bool = False, hwnd: int = 0
         return None
     start = 0
     if not from_top:
-        start = next((a for a, b, (l, t, r, bt) in page.paragraphs if l - 8 <= x <= r + 8 and t - 8 <= y <= bt + 8),
-                     next((a for a, b, (l, t, r, bt) in page.paragraphs if bt >= y), 0))
+        start = ocr_sentence_start(page, x, y)
     words = [ocr_mod.OcrWord(w.start - start, w.end - start, w.rect) for w in page.words if w.start >= start]
     log.info("OCR read %d chars (%s) from %s", len(page.text) - start, page.lang, region)
     return Target(text=page.text[start:], block_rect=region, app=app, hwnd=hwnd, ocr_words=words, lang=page.lang)
+
+
+def ocr_sentence_start(page, x: int, y: int) -> int:
+    """Offset in page.text of the sentence under (x, y): the word under the
+    pointer (or the nearest one below/after it), then the start of its sentence."""
+    from .text import split_sentences
+    if not page.words:
+        return 0
+
+    def dist(w):
+        l, t, r, b = w.rect
+        dx = max(l - x, 0, x - r)
+        dy = max(t - y, 0, y - b)
+        return (dy * 4 + dx, w.start)  # same line first
+    word = min(page.words, key=dist)
+    sents = split_sentences(page.text, analyze=False)
+    hit = next((s for s in sents if s.end > word.start), None)
+    return hit.start if hit else word.start

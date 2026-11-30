@@ -144,3 +144,30 @@
   `v0.1.0`; pushed to github.com/louatizeineb/read_aloud. Commits use the GitHub noreply address.
 - Left for the owner: demo GIF (placeholder in the README), publishing the GitHub
   Release from the tag, posting on r/software, r/accessibility and Show HN.
+
+## After v0.1.0: first hands-on feedback
+- **Reading started at the top of the page.** `read_from_point` expanded the pointer to the
+  app's own "paragraph" unit, which Edge's PDF viewer and many div-based web pages make huge.
+  New `capture.sentence_at`: read about 1,500 characters before and 800 after the pointer, find the
+  sentence with our own splitter, and start there. The hover highlight now shows that sentence.
+  The OCR path does the same (`ocr_sentence_start`).
+- **Pause at every line end.** Apps that hand over visual lines (PDF viewers) put a line
+  break mid-sentence, and each one ended a sentence (+0.45 s, sometimes treated as a "heading").
+  New `text.logical_blocks` joins soft breaks. A break stays hard after . ! ? : ;, before a bullet,
+  at a blank line, and after a short line.
+- `spikes/start_check.py`: 8/8 twice (Chrome with nested divs, Word, hard-wrapped Notepad).
+  highlight_check 13/13, 96 unit tests.
+- **Highlight misaligned in browsers.** `spikes/drift_check.py` compares boxes with each Chrome
+  text element's own short range (whole-document FindText was a bad reference: it drifts
+  itself, ~100 px by the end of a short page, so an earlier fix built on it was reverted).
+  Result: counting characters is exact on a static page, but text inserted *between* the reading start
+  and the current word (ads, lazy content) shifts later boxes: 3 of 14 off. Now each position is
+  **counted, then checked**: read the characters actually there; on a mismatch, find the expected text
+  nearby and remember the correction. Result: 0 of 14 off (mid-text insertion and top insertion).
+  Also dropped the 1 px slivers a range starting at a `<br>` reports at the previous line's end.
+- **Highlight stayed over other tabs and apps.** A background Chrome tab keeps reporting boxes
+  (at wrong positions) and doesn't flag itself off-screen. Now `Target.is_shown` hit-tests the
+  box centre and requires it to belong to the document being read (catches other tabs and covering
+  windows), and `tick()` hides the highlight within 30 ms when the window isn't in front.
+  highlight_check: 18/18 in Chrome (new: another tab, closing it, covered by Notepad), 16/16 in Word.
+- Not tested: Edge (it opens in the user's own profile), real ad-heavy sites, Bluetooth audio latency.

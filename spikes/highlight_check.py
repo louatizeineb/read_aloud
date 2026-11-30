@@ -176,7 +176,40 @@ def main():
             check("box vanishes when minimized", target.rects(i, i + 9) == [],
                   f"iconic={bool(u.IsIconic(target.hwnd))} target.hwnd={target.hwnd} win={hwnd}")
             win.GetWindowPattern().SetWindowVisualState(auto.WindowVisualState.Maximized)
+            win.SetActive(waitTime=0)
             time.sleep(0.8)
+
+            # Visible? Another tab in front, or another window covering the text.
+            u2 = ctypes.windll.user32
+            word_now = target.rects(i, i + 9)
+            check("visible when in front", target.is_shown(word_now))
+            if app_name != "word":
+                subprocess.Popen([cp.CHROME, f"--user-data-dir={cp.PROFILE / 'highlight'}",
+                                  (cp.FIX / "structure.html").resolve().as_uri()],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                time.sleep(3)
+                check("hidden when another tab is in front", not target.is_shown(target.rects(i, i + 9)),
+                      f"boxes reported anyway: {target.rects(i, i + 9)}")
+                win.SetActive(waitTime=0)
+                auto.SendKeys("{Ctrl}w", waitTime=1.5)   # close that tab: ours is in front again
+                check("visible again after closing that tab", target.is_shown(target.rects(i, i + 9)))
+            before_np = set(cp._windows())
+            subprocess.Popen(["notepad.exe"])
+            np_win = cp._wait_window(before_np, ("Notepad", "Bloc-notes", "Untitled", "Sans titre"), timeout=10)
+            time.sleep(1.5)
+            try:
+                covered = target.rects(i, i + 9)
+                fg_root = u2.GetAncestor(u2.GetForegroundWindow(), 2)
+                check("browser no longer counted as in front", fg_root != u2.GetAncestor(hwnd, 2))
+                if np_win is not None:
+                    r2 = np_win.BoundingRectangle
+                    on_top = covered and r2.left <= covered[0][0] <= r2.right and r2.top <= covered[0][1] <= r2.bottom
+                    if on_top:
+                        check("hidden when another window covers it", not target.is_shown(covered))
+            finally:
+                if np_win is not None:
+                    cp._close(np_win)
+            time.sleep(1)
 
             # Speed of one re-query (sentence + word), as app.py does every 250 ms.
             a = target.text.find("The marmalade")

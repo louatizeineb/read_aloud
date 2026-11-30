@@ -14,6 +14,7 @@ import os
 os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "0")  # Qt px == physical px == UIA px
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")  # Windows without Developer Mode: harmless
 
+import ctypes
 import logging
 import queue
 import sys
@@ -387,6 +388,9 @@ class App:
 
     def tick(self):
         """Process player events and move the highlight."""
+        if self.session and not self._target_in_front() and (
+                self.overlay.layers["sentence"] or self.overlay.layers["word"]):
+            self.overlay.clear("sentence", "word")   # back in front: the next refresh redraws it
         for kind, meta in self.player.poll_events():
             if not meta or not self.session or meta[0] != self.session.sid:
                 continue
@@ -426,14 +430,30 @@ class App:
         def job(target=s.target, a=sent.start, b=sent.end, span=span):
             sentence = target.rects(a, b)
             word = target.rects(a + span[0], a + span[1]) if span else []
+            # another tab, or a window covering the text: draw nothing (reading goes on)
+            if not target.is_shown(word or sentence):
+                return [], []
             return sentence, word
 
         def done(res, sid=s.sid):
             self._word_busy = False
-            if res:
+            if res and self._target_in_front():
                 self._set_if(sid, "sentence", res[0])
                 self._set_if(sid, "word", res[1])
         self.uia.submit(job, on_done=done)
+
+    def _target_in_front(self) -> bool:
+        """Is the window being read the foreground window? Cheap (one user32 call),
+        so tick() checks it every 30 ms and hides the highlight at once on Alt+Tab."""
+        s = self.session
+        if not s or not s.target.hwnd:
+            return True
+        try:
+            u = ctypes.windll.user32
+            fg = u.GetForegroundWindow()
+            return u.GetAncestor(fg, 2) == u.GetAncestor(s.target.hwnd, 2)   # GA_ROOT
+        except Exception:
+            return True
 
     def _set_if(self, sid, kind, rects):
         if self.session and self.session.sid == sid:

@@ -123,3 +123,38 @@ def test_heading_takes_language_of_next_paragraph():
     raw = ("The tower is old and nobody visits it anymore these days.\nLe phare de la Marmelade\n"
            "Situé sur la côte nord de l'île, le phare a été construit au XIXe siècle.")
     assert [s.lang for s in split_sentences(raw)] == ["en", "fr", "fr"]
+
+
+PDF_LIKE = (
+    "The marmalade lighthouse stood at the edge of the harbour, where the keeper\n"
+    "counted ships every evening and wrote their names in a small blue note-\n"
+    "book that he kept in his coat. Nobody knew why he did it, and when Maria\n"
+    "Haddad asked him one winter, he only smiled and kept writing.\n"
+    "History\n"
+    "The tower was built between 1847 and 1852 by a company from Glasgow that\n"
+    "also built bridges.\n"
+)
+
+
+def test_soft_line_breaks_are_joined():
+    sents = [s for s in split_sentences(PDF_LIKE)]
+    texts = [" ".join(s.text.split()) for s in sents]
+    assert texts == [
+        "The marmalade lighthouse stood at the edge of the harbour, where the keeper counted ships every "
+        "evening and wrote their names in a small blue note- book that he kept in his coat.",
+        "Nobody knew why he did it, and when Maria Haddad asked him one winter, he only smiled and kept writing.",
+        "History",
+        "The tower was built between 1847 and 1852 by a company from Glasgow that also built bridges.",
+    ]
+    assert [s.kind for s in sents] == ["text", "text", "heading", "text"]
+    # no pause inside the wrapped sentences: only the paragraph ends are block ends
+    assert [s.block_end for s in sents] == [False, True, True, True]
+    for s in sents:
+        assert PDF_LIKE[s.start:s.end] == s.text
+
+
+def test_hard_breaks_stay():
+    raw = "Ingredients:\n• Two eggs\n• Some milk\n\nThe end of one paragraph\nNext Paragraph Title\nBody text here."
+    blocks = [raw[a:b] for a, b in __import__("pointread.text", fromlist=["x"]).logical_blocks(raw)]
+    assert blocks == ["Ingredients:", "• Two eggs", "• Some milk", "The end of one paragraph",
+                      "Next Paragraph Title", "Body text here."]

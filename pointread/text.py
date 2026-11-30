@@ -40,15 +40,50 @@ class Sentence:
 _MARKER = re.compile(r"^[ \t]*(?:[•◦▪‣·∙●○■□–—*-]|\d{1,3}[.)]|[a-z]\))[ \t]+(?=\S)")
 
 
-def split_sentences(raw: str) -> list[Sentence]:
-    """Split raw text into sentences, also breaking at line breaks (headings,
-    list items, paragraphs). Also marks headings, list items and clutter."""
+_HARD_END = re.compile(r"[.!?…:;][\"'”’»)\]]*$")
+
+
+def logical_blocks(raw: str) -> list[tuple[int, int]]:
+    """(start, end) of each paragraph-like block in `raw`.
+
+    Some apps (PDF viewers above all) give text with a line break at the end of
+    every *visual* line. Those soft breaks are joined back, so a sentence that
+    wraps isn't cut in two (which would mean a pause, or even a "heading").
+    A break stays hard after sentence punctuation, before a list bullet, at a
+    blank line, and after a short line (headings, list items, last lines).
+    """
+    lines = [(m.start(), m.end()) for m in re.finditer(r"[^\r\n]+", raw) if raw[m.start():m.end()].strip()]
+    if not lines:
+        return []
+    lengths = sorted(len(raw[a:b].strip()) for a, b in lines if len(raw[a:b].strip()) >= 20)
+    typical = lengths[int(0.8 * (len(lengths) - 1))] if len(lengths) >= 3 else None
+    blocks = [list(lines[0])]
+    for (a, b) in lines[1:]:
+        prev = raw[blocks[-1][0]:blocks[-1][1]]
+        last_line = prev.splitlines()[-1].strip()
+        nxt = raw[a:b].strip()
+        gap = raw[blocks[-1][1]:a]
+        soft = False
+        if "\n\n" not in gap.replace("\r", "") and not _MARKER.match(raw[a:b]) and not _HARD_END.search(last_line):
+            if last_line.endswith("-") or nxt[:1].islower():
+                soft = True   # "exam-|ple", "the harbour and|the keeper"
+            elif typical and len(last_line) >= 0.75 * typical and len(last_line.split()) >= 5:
+                soft = True   # a full-width line that runs on into "Maria said…"
+        if soft:
+            blocks[-1][1] = b
+        else:
+            blocks.append([a, b])
+    return [tuple(x) for x in blocks]
+
+
+def split_sentences(raw: str, analyze: bool = True) -> list[Sentence]:
+    """Split raw text into sentences, breaking at paragraph-like blocks
+    (headings, list items, paragraphs; soft line wraps are joined). With
+    `analyze`, also marks headings, list items, clutter and language."""
     out: list[Sentence] = []
     items: set[int] = set()
-    # First split into blocks on line breaks (headings, list items, paragraphs).
-    for bi, block in enumerate(re.finditer(r"[^\r\n]+", raw)):
-        b_start = block.start()
-        btext = block.group()
+    for bi, (b_start, b_end) in enumerate(logical_blocks(raw)):
+        btext = raw[b_start:b_end]
         first = len(out)
         marker = _MARKER.match(btext)
         pos = marker.end() if marker else 0   # the bullet itself is neither read nor lit
@@ -73,8 +108,9 @@ def split_sentences(raw: str) -> list[Sentence]:
             s.block = bi
         if len(out) > first:
             out[-1].block_end = True
-    assign_languages(out)
-    _mark_structure(out, items)
+    if analyze:
+        assign_languages(out)
+        _mark_structure(out, items)
     return out
 
 

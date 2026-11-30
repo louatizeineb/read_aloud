@@ -60,3 +60,14 @@ def test_merge_line_rects_with_uneven_tops():
 
 def test_merge_line_rects_keeps_columns_apart():
     assert merge_line_rects([(0, 0, 100, 20), (400, 0, 500, 20)]) == [(0, 0, 100, 20), (400, 0, 500, 20)]
+
+
+def test_ocr_starts_at_sentence_under_pointer():
+    from pointread.capture import ocr_sentence_start
+    page = layout(LINES, (0, 0), "en")
+    # pointer on "stood" (second line of the paragraph) -> its sentence starts at "The marmalade"
+    stood = next(w for w in page.words if page.text[w.start:w.end] == "stood")
+    x, y = (stood.rect[0] + stood.rect[2]) // 2, (stood.rect[1] + stood.rect[3]) // 2
+    assert page.text[ocr_sentence_start(page, x, y):].startswith("The marmalade")
+    nxt = next(w for w in page.words if page.text[w.start:w.end] == "paragraph")
+    assert page.text[ocr_sentence_start(page, nxt.rect[0] + 2, nxt.rect[1] + 2):].startswith("Next paragraph")
