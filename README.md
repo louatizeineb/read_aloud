@@ -68,8 +68,22 @@ The voice model is downloaded on first run, with progress in the tray tooltip. A
 published build must follow the GPL; see [third-party licenses](docs/THIRD_PARTY.md).
 
 ## Voices
-Kokoro-82M voices, chosen in the tray menu (click one to hear a sample). **Custom blend**
-mixes two voices (25/50/75%). French uses `ff_siwis`.
+Choose the voice on the **Voice** page of the PointRead window (click ▶ to hear it).
+
+- **Kokoro** (installed by `setup.ps1`): fast and light, 13 English voices + French, and a
+  **Custom blend** of two voices. Speaking styles only change its pace.
+- **Qwen3-TTS** (optional, NVIDIA GPU): real **speaking styles** (dreamy, sexy, serious,
+  engaging, or your own instruction) and **your own voice** from a recording on the
+  **My voice** page. Install it once:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File scripts\setup_qwen.ps1
+  ```
+  It uses about 4.5 GB of GPU memory while loaded and reads at about 1.2× real time on an
+  RTX 4060 Laptop; it unloads after 10 idle minutes (Reading page).
+
+Each voice engine runs in its own process (`pointread/engines`): the app itself stays at
+about 100 MB with no GPU use, engines with conflicting dependencies coexist, and stopping
+an engine gives all of its memory back.
 
 ## How it works
 1. **Capture** (`capture.py`): UI Automation finds the text under the pointer and its

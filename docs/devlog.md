@@ -171,3 +171,31 @@
   windows), and `tick()` hides the highlight within 30 ms when the window isn't in front.
   highlight_check: 18/18 in Chrome (new: another tab, closing it, covered by Notepad), 16/16 in Word.
 - Not tested: Edge (it opens in the user's own profile), real ad-heavy sites, Bluetooth audio latency.
+
+## Issue #1: voice engines in their own process
+- `pointread/engines/`: framed protocol over the child's stdin/stdout (`protocol.py`), an
+  engine host (`python -m pointread.engines.host <engine>`), Kokoro and Qwen3-TTS adapters,
+  a model-free fake engine for tests, `EngineClient` (start, stream, cancel, crash detection,
+  restart on demand, kill the whole process tree if hung) and `EngineManager` (one engine at a
+  time, idle unload, fallback to Kokoro). `scripts/setup_qwen.ps1` builds Qwen's environment
+  with the version pins found while benchmarking.
+- The window: engine choice (Qwen enabled when installed), Qwen voice (built-in speakers +
+  your recordings), honest notes per engine, idle-unload settings on the Reading page.
+- **Measured** (`spikes/engine_check.py`, RTX 4060 Laptop):
+  - app process **97–107 MB**, no PyTorch (it was 2.3 GB with Kokoro inside);
+  - Kokoro engine process 2.07 GB RAM; first audio 0.20–0.21 s;
+  - Qwen engine process 1.9 GB RAM + 4.5 GB GPU; load 19–29 s; first audio **0.91 s for the
+    first request after loading, then 0.44–0.46 s**, about 1.5× real time when it has the GPU
+    alone (`EngineClient` direct, 5 requests);
+  - switching engines live: the old engine process exits;
+  - idle unload: Qwen process stopped, **GPU memory back to 0 MB**; the next reading reloads it.
+- Found on the way:
+  - A run where the user's own PointRead had a second Qwen engine loaded gave 4–40 s to
+    first audio: two 4.5 GB engines on an 8 GB GPU spill into system RAM. Qwen now refuses
+    to load with less than 4.8 GB free and the app falls back to Kokoro with a clear message.
+  - A venv's python.exe is a launcher: killing it orphaned the real engine, so the whole
+    process tree is now killed.
+  - An engine exits quietly when the app is gone, instead of logging tracebacks.
+  - The real `App` wasn't covered by any test (a leftover signal hookup broke startup), so
+    there's now an app smoke test.
+- Tests: 118, including 12 engine-process tests with the fake engine.

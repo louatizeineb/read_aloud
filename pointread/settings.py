@@ -17,7 +17,7 @@ log = logging.getLogger(__name__)
 
 HOTKEYS = ("ctrl", "right_ctrl", "alt")
 STYLES = ("neutral", "dreamy", "sexy", "serious", "engaging")
-ENGINES = ("kokoro", "qwen", "chatterbox")
+ENGINES = ("kokoro", "qwen")
 SPEEDS = (0.8, 0.9, 1.0, 1.1, 1.25, 1.5)
 CUSTOM = "custom"  # voice name meaning "the blend in custom_blend"
 
@@ -48,6 +48,10 @@ class Settings:
     style_intensity: float = 0.5        # 0 = barely, 1 = strongly
     custom_style: str = ""              # free text, e.g. "like a bedtime story" (engines with instructions)
     show_window_at_start: bool = True
+    qwen_voice: str = "qwen:Serena"     # "qwen:<speaker>" or "my:<recording>"
+    qwen_python: str = ""               # interpreter of the Qwen environment ("" = find it)
+    qwen_idle_minutes: float = 10       # stop the Qwen engine after this long idle (0 = never)
+    kokoro_idle_minutes: float = 0      # same for Kokoro (0 = keep it loaded: instant reading)
 
     # -- persistence ----------------------------------------------------------
     @classmethod
@@ -121,6 +125,14 @@ class Settings:
             self.style_intensity = d.style_intensity
         self.custom_style = str(self.custom_style or "")[:300]
         self.show_window_at_start = bool(self.show_window_at_start)
+        if not isinstance(self.qwen_voice, str) or not re.fullmatch(r"(qwen|my):.{1,40}", self.qwen_voice):
+            self.qwen_voice = d.qwen_voice
+        self.qwen_python = str(self.qwen_python or "")
+        for k in ("qwen_idle_minutes", "kokoro_idle_minutes"):
+            try:
+                setattr(self, k, min(240.0, max(0.0, float(getattr(self, k)))))
+            except (TypeError, ValueError):
+                setattr(self, k, getattr(d, k))
 
 
 def rgba(hex_color: str) -> tuple[int, int, int, int]:

@@ -35,11 +35,17 @@ STYLE_INFO = {
     "engaging": ("Engaging", "Lively, like a storyteller"),
 }
 
-ENGINES = [
-    ("kokoro", "Kokoro: fast, built-in voices", True, ""),
-    ("qwen", "Qwen3-TTS: styles and your own voice", False, "Being tested: see the model comparison."),
-    ("chatterbox", "Chatterbox: your own voice", False, "Being tested: see the model comparison."),
-]
+def engine_choices(qwen_python: str = "") -> list[tuple[str, str, bool, str]]:
+    from .engines import registry
+    qwen_ok = registry.available("qwen", qwen_python)
+    return [
+        ("kokoro", "Kokoro: fast, light, built-in voices", True, ""),
+        ("qwen", "Qwen3-TTS: speaking styles and your own voice (needs the GPU)", qwen_ok,
+         "" if qwen_ok else "Not installed: run scripts\\setup_qwen.ps1"),
+    ]
+
+
+QWEN_SPEAKERS = ["Serena", "Vivian", "Ryan", "Aiden", "Uncle_Fu", "Dylan", "Eric", "Ono_Anna", "Sohee"]
 
 SAMPLE_TEXT = ("The marmalade lighthouse stood at the edge of the harbour. Every evening, the old keeper "
                "climbed the stairs and counted the ships that came home.")
@@ -51,6 +57,8 @@ def voice_label(v: str) -> str:
         return "Custom blend"
     if v.startswith("my:"):
         return f"{v[3:]} (your recording)"
+    if v.startswith("qwen:"):
+        return v[5:].replace("_", " ")
     accent = {"a": "US", "b": "UK", "f": "French"}.get(v[:1], "")
     gender = {"f": "female", "m": "male"}.get(v[1:2], "")
     name = v.split("_", 1)[-1].replace("_", " ").title()
@@ -110,7 +118,7 @@ class VoicePage:
 
         c, cl = card("Engine", "The voice model that does the reading. More engines are being compared now.")
         self.engine = QComboBox()
-        for key, label, enabled, tip in ENGINES:
+        for key, label, enabled, tip in engine_choices(st.qwen_python):
             self.engine.addItem(label, key)
             item = self.engine.model().item(self.engine.count() - 1)
             item.setEnabled(enabled)
@@ -118,10 +126,20 @@ class VoicePage:
                 item.setToolTip(tip)
         self.engine.setCurrentIndex(max(0, self.engine.findData(st.engine)))
         cl.addLayout(row(self.engine))
+        self.engine_note = QLabel("", objectName="muted", wordWrap=True)
+        cl.addWidget(self.engine_note)
         lay.addWidget(c)
+
+        self.qwen_card, cl = card("Qwen voice", "A built-in Qwen speaker (follows the speaking style), or one "
+                                                 "of your recordings (cloned).")
+        self.qwen_voice = QComboBox(minimumWidth=260)
+        self.qwen_play = QPushButton("▶  Preview", objectName="secondary")
+        cl.addLayout(row(self.qwen_voice, self.qwen_play))
+        lay.addWidget(self.qwen_card)
 
         from .tts import EN_VOICES, FR_VOICES
         c, cl = card("English voice")
+        self.en_card = c
         self.en = QComboBox(minimumWidth=260)
         for v in EN_VOICES + ["custom"]:
             self.en.addItem(voice_label(v), v)
@@ -130,6 +148,7 @@ class VoicePage:
         lay.addWidget(c)
 
         c, cl = card("French voice")
+        self.fr_card = c
         self.fr = QComboBox(minimumWidth=260)
         for v in FR_VOICES:
             self.fr.addItem(voice_label(v), v)
@@ -161,6 +180,7 @@ class VoicePage:
         lay.addWidget(self.blend_card)
 
         c, cl = card("Pace", "How fast the voice reads. 1.00× is the voice's natural speed.")
+        self.pace_card = c
         self.pace = QSlider(Qt.Orientation.Horizontal, minimum=50, maximum=200, singleStep=5, pageStep=10)
         self.pace.setTickInterval(25)
         self.pace.setTickPosition(QSlider.TickPosition.TicksBelow)
@@ -185,7 +205,10 @@ class VoicePage:
         lay.addWidget(c)
         lay.addStretch(1)
 
-        self.engine.currentIndexChanged.connect(lambda: app.set_setting("engine", self.engine.currentData()))
+        self.engine.activated.connect(lambda: app.set_setting("engine", self.engine.currentData()))
+        self.qwen_voice.activated.connect(lambda: app.set_setting("qwen_voice", self.qwen_voice.currentData(),
+                                                                  preview="en"))
+        self.qwen_play.clicked.connect(lambda: app.preview("en"))
         self.en.activated.connect(self._pick_en)
         self.blend_a.activated.connect(lambda: app.set_blend("a", self.blend_a.currentData()))
         self.blend_b.activated.connect(lambda: app.set_blend("b", self.blend_b.currentData()))
@@ -207,7 +230,26 @@ class VoicePage:
 
     def refresh(self):
         st = self.win.app.settings
-        self.blend_card.setVisible(st.voice_en == "custom")
+        qwen = st.engine == "qwen"
+        self.engine.blockSignals(True)
+        self.engine.setCurrentIndex(max(0, self.engine.findData(st.engine)))
+        self.engine.blockSignals(False)
+        for w in (self.en_card, self.fr_card, self.pace_card):
+            w.setVisible(not qwen)
+        self.qwen_card.setVisible(qwen)
+        self.engine_note.setText(
+            "Qwen3-TTS uses about 4.5 GB of GPU memory while loaded and reads at about 1.2× real time on an "
+            "RTX 4060 Laptop. It frees the memory after being idle (Reading page)." if qwen else "")
+        self.engine_note.setVisible(qwen)
+        self.qwen_voice.blockSignals(True)
+        self.qwen_voice.clear()
+        for spk in QWEN_SPEAKERS:
+            self.qwen_voice.addItem(voice_label("qwen:" + spk), "qwen:" + spk)
+        for v in recorder.list_voices():
+            self.qwen_voice.addItem(voice_label("my:" + v["name"]), "my:" + v["name"])
+        self.qwen_voice.setCurrentIndex(max(0, self.qwen_voice.findData(st.qwen_voice)))
+        self.qwen_voice.blockSignals(False)
+        self.blend_card.setVisible(st.voice_en == "custom" and not qwen)
         for combo, value in ((self.blend_a, st.custom_blend["a"]), (self.blend_b, st.custom_blend["b"])):
             combo.blockSignals(True)
             combo.setCurrentIndex(max(0, combo.findData(value)))
@@ -226,9 +268,9 @@ class VoicePage:
         self.pace_label.setText(f"{st.speed:.2f}×")
         n = len(recorder.list_voices())
         self.my_voice_note.setText(
-            f"You have {n} recorded voice{'s' if n != 1 else ''}. Reading with your own voice needs an engine "
-            "that can clone voices (Qwen3-TTS or Chatterbox), which is being tested now." if n else "")
-        self.my_voice_note.setVisible(bool(n))
+            f"You have {n} recorded voice{'s' if n != 1 else ''}. To read with it, choose Qwen3-TTS above "
+            "and pick it as the Qwen voice." if n and not qwen else "")
+        self.my_voice_note.setVisible(bool(self.my_voice_note.text()))
 
 
 class StylePage:
@@ -291,8 +333,11 @@ class StylePage:
         self.custom.setText(st.custom_style)
         if st.engine == "kokoro":
             self.note.setText("With Kokoro, styles only change the pace (dreamy and sexy are slower, engaging a "
-                              "little faster): Kokoro can't change its tone. Full styles come with Qwen3-TTS, "
-                              "which is being tested now.")
+                              "little faster): Kokoro can't change its tone. Choose Qwen3-TTS on the Voice page "
+                              "for full styles.")
+        elif st.qwen_voice.startswith("my:"):
+            self.note.setText("With your own voice, the style comes from how you read your recording: record a "
+                              "clip in this style on the My voice page and it will be used.")
         else:
             self.note.setText("")
         self.note.setVisible(bool(self.note.text()))
@@ -528,6 +573,24 @@ class ReadingPage:
             cl.addWidget(w)
         lay.addWidget(c)
 
+        c, cl = card("Memory", "An idle voice can be unloaded to give its memory back; it loads again "
+                               "(a few seconds) the next time you read.")
+        self.idle = {}
+        g = QGridLayout()
+        for r, (key, label) in enumerate((("qwen_idle_minutes", "Unload Qwen3-TTS when idle for"),
+                                          ("kokoro_idle_minutes", "Unload Kokoro when idle for"))):
+            combo = QComboBox()
+            for mins, text in ((0, "Never"), (5, "5 minutes"), (10, "10 minutes"), (30, "30 minutes"),
+                               (60, "1 hour")):
+                combo.addItem(text, mins)
+            combo.activated.connect(lambda _=0, k=key, cb=combo: app.set_setting(k, float(cb.currentData())))
+            self.idle[key] = combo
+            g.addWidget(QLabel(label), r, 0)
+            g.addWidget(combo, r, 1)
+        g.setColumnStretch(2, 1)
+        cl.addLayout(g)
+        lay.addWidget(c)
+
         c, cl = card("Files")
         self.open_settings = QPushButton("Open settings file", objectName="secondary")
         self.open_logs = QPushButton("Open log folder", objectName="secondary")
@@ -574,6 +637,11 @@ class ReadingPage:
         self.show_start.setChecked(st.show_window_at_start)
         for w in (self.hotkey, self.preset, self.ocr, self.login, self.show_start):
             w.blockSignals(False)
+        for key, combo in self.idle.items():
+            combo.blockSignals(True)
+            i = combo.findData(int(getattr(st, key)))
+            combo.setCurrentIndex(i if i >= 0 else 0)
+            combo.blockSignals(False)
 
         def css(hex_color):
             r, g, b, a = rgba(hex_color)

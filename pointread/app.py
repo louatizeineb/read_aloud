@@ -3,7 +3,8 @@
 Threads:
   main (Qt)     overlay, tray, timers, all state
   uia worker    every UI Automation call (COM objects stay on that thread)
-  synth         Kokoro synthesis, a few sentences ahead of playback
+  synth         asks the voice engine process for audio, a few sentences ahead of playback
+  engine        the voice engine runs in its own process (pointread/engines, issue #1)
   audio         sounddevice callback (player.py)
   hotkey        pynput hooks -> Qt signals
 """
@@ -132,8 +133,8 @@ class Bridge(QObject):
     tap = pyqtSignal()
     double_tap = pyqtSignal()
     media_play_pause = pyqtSignal()
-    voice_ready = pyqtSignal(object)
     progress = pyqtSignal(str)           # first-run download status
+    engine_event = pyqtSignal(str, dict)  # from the engine client thread
 
 
 # ---------------------------------------------------------------------------
@@ -158,7 +159,9 @@ class App:
         self.overlay.set_colors({k: rgba(v) for k, v in self.settings.colors.items()})
         self.uia = UiaWorker(self.bridge)
         self.player = Player()
-        self.synth = None                 # set when the voice has loaded
+        from .engines.manager import EngineManager
+        self.engines = EngineManager(self.settings, on_event=lambda ev, msg: self.bridge.engine_event.emit(ev, msg),
+                                     log_dir=LOG_DIR)
         self._voice_failed = False
         self.quitting = False
         self.session: Session | None = None
@@ -174,14 +177,16 @@ class App:
         b.hold_cancel.connect(self.on_hold_cancel)
         b.tap.connect(self.on_tap)
         b.double_tap.connect(self.on_double_tap)
-        b.voice_ready.connect(self.on_voice_ready)
         b.media_play_pause.connect(self.on_media_play_pause)
         b.progress.connect(self.on_progress)
+        b.engine_event.connect(self.on_engine_event)
 
         self.hover_timer = QTimer(interval=80, timeout=self.update_hover)
         self.tick_timer = QTimer(interval=30, timeout=self.tick)   # runs only while reading
         self.watchdog = QTimer(interval=500, timeout=self._check_uia)
         self.watchdog.start()
+        self.idle_timer = QTimer(interval=30_000, timeout=self.engines.check_idle)   # unload idle engines
+        self.idle_timer.start()
 
         self.gestures = CtrlGestures(
             on_hold_start=b.hold_start.emit, on_hold_end=b.hold_end.emit,
@@ -196,7 +201,7 @@ class App:
             self.window.show()
         self._listen_for_second_launch()
         qapp.aboutToQuit.connect(self._shutdown)   # also covers Windows logoff
-        threading.Thread(target=self._load_voice, daemon=True).start()
+        self.engines.start()             # loads in its own process; the app is usable meanwhile
 
     # -- single instance --------------------------------------------------------
     def _listen_for_second_launch(self):
@@ -229,35 +234,36 @@ class App:
         if self.session:
             self.on_tap()
 
-    # -- voice loading ------------------------------------------------------
-    def _load_voice(self):
-        t0 = time.time()
-        try:
-            from . import tts
-            st = self.settings
-            voices = {st.voice_en, st.voice_fr, st.custom_blend["a"], st.custom_blend["b"]}
-            missing = tts.missing_files(sorted(voices))
-            if missing:   # first run: ~330 MB, show progress instead of a silent wait
-                log.info("downloading %s", missing)
-                self.bridge.progress.emit("first-run")
-                tts.download(missing, on_progress=self.bridge.progress.emit)
-            s = tts.Synth()
-            s.synth("Ready.", "en")          # warm up
-            log.info("voice ready on %s in %.1fs", s.device, time.time() - t0)
-            self.bridge.voice_ready.emit(s)
-            try:  # load the French pipeline now, not on the first French sentence (~0.6 s)
-                s.synth("Prêt.", "fr")
-            except Exception:
-                log.warning("French warm-up failed", exc_info=True)
-        except Exception:
-            log.exception("voice failed to load")
-            self._voice_failed = True
-            self.bridge.voice_ready.emit(None)
+    # -- voice engine ---------------------------------------------------------
+    @property
+    def synth(self) -> bool:
+        """True when the voice engine is loaded and ready (kept for older call sites)."""
+        return self.engines.ready
 
-    def on_voice_ready(self, synth):
-        self.synth = synth
-        if synth:
-            self._apply_voice_settings()
+    def on_engine_event(self, ev: str, msg: dict):
+        name = msg.get("engine", "")
+        if ev == "ready":
+            info = msg.get("info", {})
+            log.info("%s engine ready on %s (pid %s)", name, info.get("device"), msg.get("pid"))
+            self._voice_failed = False
+        elif ev == "progress":
+            self.on_progress(msg.get("text", ""))
+            return
+        elif ev == "fatal":
+            log.error("%s engine could not start: %s", name, msg.get("message"))
+            if name != "kokoro":
+                self.notify("PointRead", f"The {name} voice couldn't start ({msg.get('message')}). "
+                                         "Using Kokoro instead.", warning=True)
+                self.engines.start("kokoro")
+            else:
+                self._voice_failed = True
+        elif ev == "died":
+            log.error("%s engine stopped unexpectedly: %s", name, msg.get("message"))
+            # the next reading restarts it (EngineClient.stream starts a failed engine)
+        elif ev == "fallback":
+            self.notify("PointRead", f"{msg.get('message')}: using Kokoro.", warning=True)
+        elif ev == "unloaded":
+            log.info("%s engine unloaded after being idle", name)
         self._update_status()
 
     def on_progress(self, text: str):
@@ -269,29 +275,34 @@ class App:
             return
         self.status_action.setText(text)
         self.tray.setToolTip(f"PointRead: {text}")
-        self.window.set_status(text, False)
-
-    def _apply_voice_settings(self):
-        st, s = self.settings, self.synth
-        s.voices["en"], s.voices["fr"] = st.voice_en, st.voice_fr
-        s.speed = st.speed
-        s.blend = dict(st.custom_blend)
-        s.style, s.style_intensity = st.style, st.style_intensity
+        if getattr(self, "window", None):
+            self.window.set_status(text, False)
 
     def _update_status(self):
         key = HOTKEY_LABELS[self.settings.hotkey]
-        self.status_action.setText(f"Ready: hold {key} and point" if self.synth
-                                   else "Loading voice…" if self.synth is None and not self._voice_failed
-                                   else "Voice failed: see log")
-        self.tray.setToolTip("PointRead" if self.synth else f"PointRead: {self.status_action.text()}")
+        state, name = self.engines.state, {"qwen": "Qwen3-TTS", "kokoro": "Kokoro"}.get(self.engines.name, "voice")
+        if state == "ready":
+            text = f"Ready ({name}): hold {key} and point"
+        elif state == "starting":
+            text = f"Loading {name}…"
+        elif state == "stopped":
+            text = f"{name} unloaded to save memory: it reloads when you read"
+        elif self._voice_failed:
+            text = "Voice failed: see log"
+        else:
+            text = f"{name} stopped: it restarts when you read"
+        self.status_action.setText(text)
+        self.tray.setToolTip("PointRead" if self.synth else f"PointRead: {text}")
         if getattr(self, "window", None):
             self.window.set_status(self.status_action.text(), bool(self.synth))
 
     # -- gestures -------------------------------------------------------------
     def on_hold_start(self):
-        if not self.synth:
+        if not self.engines.usable:
             winsound.MessageBeep(winsound.MB_OK)
             return
+        if self.engines.state == "stopped":
+            self.engines.start()          # unloaded while idle: load it now, reading waits for it
         self._holding = True
         self.hover_timer.start()
         self.update_hover()
@@ -319,7 +330,7 @@ class App:
     def on_double_tap(self):
         if self.session:
             self.stop(chime_=True)
-        elif self.synth:
+        elif self.engines.usable:
             x, y = capture.cursor_pos()
             self.uia.submit(capture.read_visible, x, y, 30_000, self.settings.ocr_fallback,
                             on_done=self.start_reading, timeout=self._read_timeout())
@@ -354,30 +365,48 @@ class App:
         self.tick_timer.start()
 
     def _synth_loop(self, s: Session):
-        from .tts import align_words
+        from .tts import Word, align_words
         sr = self.player.sr
+        live = lambda: self._sid == s.sid
         for i, sent in enumerate(s.sentences):
-            while self._sid == s.sid and self._queued_ahead(s, i) > 3:
+            while live() and self._queued_ahead(s, i) > 3:
                 time.sleep(0.05)
-            if self._sid != s.sid:
+            if not live():
                 return
             pause = pause_after(s.sentences, i)
             if looks_like_code(sent.text):
-                audio, spans = _tick(sr), []
-            else:
-                t0 = time.time()
-                spoken = clean_for_speech(sent.text, sent.lang)
-                if sent.prefix:               # "First, …" for list items
-                    spoken = f"{sent.prefix} {spoken}"
-                audio, words = self.synth.synth(spoken, sent.lang)
-                spans = align_words(sent.text, words)
-                log.debug("synth %d chars in %.2fs -> %.2fs audio", len(sent.text),
-                          time.time() - t0, len(audio) / sr)
-            audio = np.concatenate([audio, np.zeros(int(sr * pause), np.float32)])
-            if self._sid != s.sid:
+                self.player.enqueue(np.concatenate([_tick(sr), np.zeros(int(sr * pause), np.float32)]),
+                                    meta=(s.sid, i, []))
+                continue
+            spoken = clean_for_speech(sent.text, sent.lang)
+            if sent.prefix:               # "First, …" for list items
+                spoken = f"{sent.prefix} {spoken}"
+            t0, offset, first = time.time(), 0.0, True
+            log.info("sentence %d/%d -> %s engine (%s, %d chars)", i + 1, len(s.sentences), self.engines.name,
+                     self.engines.state, len(spoken))
+            try:
+                for audio, words in self.engines.stream(self.engines.request(spoken, sent.lang),
+                                                        cancelled=lambda: not live()):
+                    if not live():
+                        return
+                    if first:
+                        log.info("sentence %d: first audio from the engine after %.2f s", i + 1, time.time() - t0)
+                        first = False
+                    # word times are measured from the sentence start; each chunk gets its own slice
+                    dur = len(audio) / sr
+                    spans = [(a, b_, ts - offset, te - offset)
+                             for a, b_, ts, te in align_words(sent.text, [Word(*w) for w in words])
+                             if offset <= ts < offset + dur]
+                    self.player.enqueue(audio, meta=(s.sid, i, spans))
+                    offset += dur
+            except Exception as e:
+                log.error("voice engine failed on a sentence: %s", e)
+                self.bridge.call.emit(lambda: self.notify("PointRead", f"The voice stopped: {e}", warning=True))
                 return
-            self.player.enqueue(audio, meta=(s.sid, i, spans))
-        if self._sid == s.sid:
+            log.debug("synth %d chars in %.2fs -> %.2fs audio", len(sent.text), time.time() - t0, offset)
+            if live():
+                self.player.enqueue(np.zeros(int(sr * pause), np.float32), meta=(s.sid, i, []))
+        if live():
             self.player.enqueue(chime(sr), meta=(s.sid, "end", []))
 
     def _queued_ahead(self, s: Session, i: int) -> int:
@@ -396,7 +425,6 @@ class App:
         """Process player events and move the highlight (every 30 ms while reading)."""
         if self.session is None and not self.player.busy:
             self.tick_timer.stop()       # idle: no wake-ups 33 times a second
-            self._release_gpu_cache()
             return
         if self.session and not self._target_in_front() and (
                 self.overlay.layers["sentence"] or self.overlay.layers["word"]):
@@ -506,9 +534,11 @@ class App:
             return
         setattr(self.settings, name, value)
         self._save_settings()
-        if self.synth:
-            self._apply_voice_settings()
-        if name in ("engine", "style"):
+        if name == "engine":
+            self.stop(chime_=False)
+            self.engines.start(value)       # stops the previous engine first: one at a time
+            self._update_status()
+        if name in ("engine", "style", "qwen_voice"):
             self.window.refresh()
         if preview:
             self.preview(preview)
@@ -518,8 +548,6 @@ class App:
     def set_blend(self, key, value):
         self.settings.custom_blend[key] = value
         self._save_settings()
-        if self.synth:
-            self._apply_voice_settings()
         self._preview("en", force_custom=True)
 
     def set_hotkey(self, hotkey):
@@ -553,19 +581,10 @@ class App:
         """Read text typed in the window (no highlight: it isn't on the page)."""
         if not text.strip():
             return
-        if not self.synth:
+        if not self.engines.usable:
             winsound.MessageBeep(winsound.MB_OK)
             return
         self.start_reading(capture.Target(text=text, app="PointRead window"))
-
-    def _release_gpu_cache(self):
-        """Give back GPU memory PyTorch kept cached during a reading (~100-150 MB)."""
-        try:
-            import torch
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except Exception:
-            pass
 
     def play_audio(self, audio):
         """Play a clip (a voice recording) through the reading player."""
@@ -576,25 +595,21 @@ class App:
 
     def _preview(self, lang: str, force_custom: bool = False):
         """Say a short sample sentence in the chosen voice."""
-        if not self.synth:
+        if not self.engines.usable:
             winsound.MessageBeep(winsound.MB_OK)
             return
         from .tts import PREVIEW
         self.stop(chime_=False)
-        synth, sid = self.synth, self._sid
+        sid = self._sid
+        voice = CUSTOM if force_custom and self.engines.name == "kokoro" else None
+        req = self.engines.request(PREVIEW[lang], lang, voice=voice)
 
         def work():
-            old = synth.voices.get(lang)
             try:
-                if force_custom:
-                    synth.voices[lang] = CUSTOM
-                audio, _ = synth.synth(PREVIEW[lang], lang)
-            except Exception:
-                log.exception("voice preview failed")
+                audio, _ = self.engines.synth(req)
+            except Exception as e:
+                log.error("voice preview failed: %s", e)
                 return
-            finally:
-                if force_custom:
-                    synth.voices[lang] = old
             if self._sid == sid:      # nothing started reading meanwhile
                 self.player.enqueue(audio, meta=None)
                 self.bridge.call.emit(self.tick_timer.start)
@@ -625,7 +640,7 @@ class App:
         self._down = True
         log.info("quitting")
         for step in (lambda: self.stop(chime_=False), self.hover_timer.stop, self.tick_timer.stop,
-                     self.watchdog.stop, self.overlay.clear, self.gestures.stop, self.player.close,
+                     self.watchdog.stop, self.idle_timer.stop, self.engines.stop, self.overlay.clear, self.gestures.stop, self.player.close,
                      self.tray.hide, self._server.close):
             try:
                 step()

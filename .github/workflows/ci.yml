@@ -25,6 +25,6 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install --no-deps -e .
-          python -m pip install pytest numpy num2words lingua-language-detector PyQt6 sounddevice soundfile pynput uiautomation comtypes
+          python -m pip install pytest numpy num2words lingua-language-detector PyQt6 sounddevice soundfile pynput uiautomation comtypes psutil
       - name: Run tests
         run: python -m pytest -q
