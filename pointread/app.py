@@ -25,7 +25,7 @@ from pathlib import Path
 
 import numpy as np
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
-from PyQt6.QtGui import QAction, QActionGroup, QColor, QIcon, QPainter, QPixmap
+from PyQt6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
@@ -33,7 +33,7 @@ from . import capture, startup
 from .hotkey import CtrlGestures
 from .overlay import Overlay
 from .player import Player, chime
-from .settings import CUSTOM, HOTKEYS, SPEEDS, Settings, rgba, settings_path
+from .settings import CUSTOM, Settings, rgba, settings_path
 from .text import clean_for_speech, looks_like_code, pause_after, split_sentences
 
 HOTKEY_LABELS = {"ctrl": "Ctrl", "right_ctrl": "Right Ctrl", "alt": "Alt"}
@@ -160,6 +160,7 @@ class App:
         self.player = Player()
         self.synth = None                 # set when the voice has loaded
         self._voice_failed = False
+        self.quitting = False
         self.session: Session | None = None
         self._sid = 0
         self._hover_busy = False
@@ -178,8 +179,7 @@ class App:
         b.progress.connect(self.on_progress)
 
         self.hover_timer = QTimer(interval=80, timeout=self.update_hover)
-        self.tick_timer = QTimer(interval=30, timeout=self.tick)
-        self.tick_timer.start()
+        self.tick_timer = QTimer(interval=30, timeout=self.tick)   # runs only while reading
         self.watchdog = QTimer(interval=500, timeout=self._check_uia)
         self.watchdog.start()
 
@@ -190,6 +190,10 @@ class App:
             on_media_play_pause=b.media_play_pause.emit)
         self.gestures.start()
         self._build_tray()
+        from .window import MainWindow
+        self.window = MainWindow(self, _icon())
+        if self.settings.show_window_at_start or "--show" in sys.argv:
+            self.window.show()
         self._listen_for_second_launch()
         qapp.aboutToQuit.connect(self._shutdown)   # also covers Windows logoff
         threading.Thread(target=self._load_voice, daemon=True).start()
@@ -213,10 +217,7 @@ class App:
             log.info("quit requested by another launch")
             self.quit()
             return
-        key = HOTKEY_LABELS[self.settings.hotkey]
-        self.tray.showMessage("PointRead is already running",
-                              f"Hold {key}, point at text and release to hear it. Settings are in this tray icon.",
-                              QSystemTrayIcon.MessageIcon.Information, 4000)
+        self.open_window()   # starting it again just brings the window up
 
     # -- robustness ---------------------------------------------------------------
     def _check_uia(self):
@@ -268,12 +269,14 @@ class App:
             return
         self.status_action.setText(text)
         self.tray.setToolTip(f"PointRead: {text}")
+        self.window.set_status(text, False)
 
     def _apply_voice_settings(self):
         st, s = self.settings, self.synth
         s.voices["en"], s.voices["fr"] = st.voice_en, st.voice_fr
         s.speed = st.speed
         s.blend = dict(st.custom_blend)
+        s.style, s.style_intensity = st.style, st.style_intensity
 
     def _update_status(self):
         key = HOTKEY_LABELS[self.settings.hotkey]
@@ -281,6 +284,8 @@ class App:
                                    else "Loading voice…" if self.synth is None and not self._voice_failed
                                    else "Voice failed: see log")
         self.tray.setToolTip("PointRead" if self.synth else f"PointRead: {self.status_action.text()}")
+        if getattr(self, "window", None):
+            self.window.set_status(self.status_action.text(), bool(self.synth))
 
     # -- gestures -------------------------------------------------------------
     def on_hold_start(self):
@@ -346,6 +351,7 @@ class App:
         s = self.session = Session(self._sid, target)
         log.info("reading %d sentences (%d chars) from %r", len(s.sentences), len(target.text), target.app)
         threading.Thread(target=self._synth_loop, args=(s,), daemon=True).start()
+        self.tick_timer.start()
 
     def _synth_loop(self, s: Session):
         from .tts import align_words
@@ -387,7 +393,11 @@ class App:
             self.player.enqueue(chime(self.player.sr), meta=None)
 
     def tick(self):
-        """Process player events and move the highlight."""
+        """Process player events and move the highlight (every 30 ms while reading)."""
+        if self.session is None and not self.player.busy:
+            self.tick_timer.stop()       # idle: no wake-ups 33 times a second
+            self._release_gpu_cache()
+            return
         if self.session and not self._target_in_front() and (
                 self.overlay.layers["sentence"] or self.overlay.layers["word"]):
             self.overlay.clear("sentence", "word")   # back in front: the next refresh redraws it
@@ -459,94 +469,67 @@ class App:
         if self.session and self.session.sid == sid:
             self.overlay.set_layer(kind, rects)
 
-    # -- tray -------------------------------------------------------------------
+    # -- tray (small: the window holds the settings) -------------------------------
     def _build_tray(self):
-        from .tts import EN_VOICES, FR_VOICES
-        st = self.settings
         self.tray = QSystemTrayIcon(_icon(), self.qapp)
         self.tray.setToolTip("PointRead")
         m = QMenu()
         self.status_action = QAction("Loading voice…", m, enabled=False)
         m.addAction(self.status_action)
         m.addSeparator()
-
-        def radio(menu, items, current, on_pick):
-            """Checkable group: items = [(label, value)]; on_pick(value)."""
-            group = QActionGroup(menu)
-            for label, value in items:
-                a = QAction(label, menu, checkable=True, checked=(value == current))
-                a.triggered.connect(lambda _=False, v=value: on_pick(v))
-                group.addAction(a)
-                menu.addAction(a)
-            return group
-
-        vm = m.addMenu("English voice (click to hear it)")
-        radio(vm, [(v, v) for v in EN_VOICES] + [("Custom blend", CUSTOM)], st.voice_en,
-              lambda v: self._set("voice_en", v, preview="en"))
-        fm = m.addMenu("French voice (click to hear it)")
-        radio(fm, [(v, v) for v in FR_VOICES], st.voice_fr, lambda v: self._set("voice_fr", v, preview="fr"))
-
-        bm = m.addMenu("Custom blend")
-        for slot, title in (("a", "Voice A"), ("b", "Voice B")):
-            sub = bm.addMenu(title)
-            radio(sub, [(v, v) for v in EN_VOICES], st.custom_blend[slot],
-                  lambda v, slot=slot: self._set_blend(slot, v))
-        mix = bm.addMenu("Mix")
-        radio(mix, [("25% A / 75% B", 0.25), ("50% / 50%", 0.5), ("75% A / 25% B", 0.75)],
-              st.custom_blend["weight"], lambda w: self._set_blend("weight", w))
-        bm.addAction("Hear the blend", lambda: self._preview("en", force_custom=True))
-
-        sm = m.addMenu("Speed")
-        radio(sm, [(f"{sp:g}×", sp) for sp in SPEEDS], st.speed, lambda sp: self._set("speed", sp))
-
-        km = m.addMenu("Hotkey")
-        radio(km, [(HOTKEY_LABELS[k], k) for k in HOTKEYS], st.hotkey, self._set_hotkey)
-
-        cm = m.addMenu("Highlight colours")
-        current = next((n for n, c in COLOR_PRESETS.items()
-                        if all(st.colors.get(k) == v for k, v in c.items())), None)
-        radio(cm, [(n, n) for n in COLOR_PRESETS], current, self._set_colors)
-
-        ocr = QAction("Use OCR when an app has no readable text", m, checkable=True, checked=st.ocr_fallback)
-        ocr.triggered.connect(lambda on: self._set("ocr_fallback", bool(on)))
-        m.addAction(ocr)
-
-        login = QAction("Start at login", m, checkable=True, checked=startup.is_enabled())
-        login.triggered.connect(self._set_start_at_login)
-        m.addAction(login)
-
+        open_action = m.addAction("Open PointRead", self.open_window)
+        m.setDefaultAction(open_action)
+        self.pause_action = m.addAction("Pause / resume reading", self.on_tap)
+        m.addAction("Stop reading", lambda: self.stop(chime_=False))
         m.addSeparator()
-        m.addAction("Open settings file", self._open_settings)
-        m.addAction("Open log folder", lambda: os.startfile(LOG_DIR))
         m.addAction("Quit", self.quit)
         self.tray.setContextMenu(m)
+        self.tray.activated.connect(self._tray_clicked)
         self.tray.show()
         self._menu = m
 
-    def _set(self, name, value, preview: str | None = None):
+    def _tray_clicked(self, reason):
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
+            self.open_window()
+
+    def open_window(self):
+        self.window.refresh()
+        self.window.bring_up()
+
+    def notify(self, title: str, text: str, warning: bool = False):
+        icon = QSystemTrayIcon.MessageIcon.Warning if warning else QSystemTrayIcon.MessageIcon.Information
+        self.tray.showMessage(title, text, icon, 5000)
+
+    # -- settings API (used by the window) ------------------------------------------
+    def set_setting(self, name, value, preview: str | None = None):
+        if getattr(self.settings, name) == value and not preview:
+            return
         setattr(self.settings, name, value)
         self._save_settings()
         if self.synth:
             self._apply_voice_settings()
+        if name in ("engine", "style"):
+            self.window.refresh()
         if preview:
-            self._preview(preview)
+            self.preview(preview)
 
-    def _set_blend(self, key, value):
+    _set = set_setting   # older name
+
+    def set_blend(self, key, value):
         self.settings.custom_blend[key] = value
         self._save_settings()
         if self.synth:
             self._apply_voice_settings()
-        if self.settings.voice_en == CUSTOM or key == "weight":
-            self._preview("en", force_custom=True)
+        self._preview("en", force_custom=True)
 
-    def _set_hotkey(self, hotkey):
+    def set_hotkey(self, hotkey):
         self.settings.hotkey = hotkey
         self._save_settings()
         self.gestures.set_hotkey(hotkey)
         self._update_status()
 
-    def _set_colors(self, preset):
-        self.settings.colors.update(COLOR_PRESETS[preset])
+    def set_colors(self, colors: dict):
+        self.settings.colors.update(colors)
         self._save_settings()
         self.overlay.set_colors({k: rgba(v) for k, v in self.settings.colors.items()})
 
@@ -556,9 +539,40 @@ class App:
         except OSError:
             log.exception("could not save settings")
 
-    def _open_settings(self):
+    def open_settings(self):
         self._save_settings()
         os.startfile(settings_path())
+
+    def open_logs(self):
+        os.startfile(LOG_DIR)
+
+    def preview(self, lang: str):
+        self._preview(lang, force_custom=False)
+
+    def read_text(self, text: str):
+        """Read text typed in the window (no highlight: it isn't on the page)."""
+        if not text.strip():
+            return
+        if not self.synth:
+            winsound.MessageBeep(winsound.MB_OK)
+            return
+        self.start_reading(capture.Target(text=text, app="PointRead window"))
+
+    def _release_gpu_cache(self):
+        """Give back GPU memory PyTorch kept cached during a reading (~100-150 MB)."""
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+
+    def play_audio(self, audio):
+        """Play a clip (a voice recording) through the reading player."""
+        import numpy as np
+        self.stop(chime_=False)
+        self.player.enqueue(np.asarray(audio, dtype=np.float32).reshape(-1), meta=None)
+        self.tick_timer.start()
 
     def _preview(self, lang: str, force_custom: bool = False):
         """Say a short sample sentence in the chosen voice."""
@@ -583,9 +597,10 @@ class App:
                     synth.voices[lang] = old
             if self._sid == sid:      # nothing started reading meanwhile
                 self.player.enqueue(audio, meta=None)
+                self.bridge.call.emit(self.tick_timer.start)
         threading.Thread(target=work, daemon=True).start()
 
-    def _set_start_at_login(self, on: bool):
+    def set_start_at_login(self, on: bool):
         try:
             if on:
                 path = startup.enable()
@@ -595,10 +610,12 @@ class App:
                 log.info("start at login: off")
         except Exception:
             log.exception("could not change start at login")
-            self.tray.showMessage("PointRead", "Couldn't change the Startup shortcut. See the log.",
-                                  QSystemTrayIcon.MessageIcon.Warning, 4000)
+            self.notify("PointRead", "Couldn't change the Startup shortcut. See the log.", warning=True)
 
     def quit(self):
+        # Qt 6 asks every window to close before quitting, and the main window
+        # refuses (it hides to the tray), which silently cancelled the quit.
+        self.quitting = True
         self.qapp.quit()   # _shutdown runs from aboutToQuit
 
     def _shutdown(self):
@@ -655,7 +672,7 @@ def main():
         log.info("asked the running instance to quit" if ok else "--quit: nothing running")
         return 0
     if _tell_running_instance(b"show"):
-        log.info("already running; told the running instance to show a message")
+        log.info("already running; told the running instance to show its window")
         return 0
     app = App(qapp)  # noqa: F841  (keep a reference for the event loop's lifetime)
     log.info("started; logs in %s", LOG_DIR)

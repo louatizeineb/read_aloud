@@ -16,6 +16,8 @@ from pathlib import Path
 log = logging.getLogger(__name__)
 
 HOTKEYS = ("ctrl", "right_ctrl", "alt")
+STYLES = ("neutral", "dreamy", "sexy", "serious", "engaging")
+ENGINES = ("kokoro", "qwen", "chatterbox")
 SPEEDS = (0.8, 0.9, 1.0, 1.1, 1.25, 1.5)
 CUSTOM = "custom"  # voice name meaning "the blend in custom_blend"
 
@@ -41,6 +43,11 @@ class Settings:
     # Kokoro can average voices: weight * a + (1 - weight) * b
     custom_blend: dict = field(default_factory=lambda: {"a": "af_heart", "b": "af_bella", "weight": 0.5})
     ocr_fallback: bool = True
+    engine: str = "kokoro"
+    style: str = "neutral"
+    style_intensity: float = 0.5        # 0 = barely, 1 = strongly
+    custom_style: str = ""              # free text, e.g. "like a bedtime story" (engines with instructions)
+    show_window_at_start: bool = True
 
     # -- persistence ----------------------------------------------------------
     @classmethod
@@ -77,7 +84,7 @@ class Settings:
     # -- validation -------------------------------------------------------------
     def _validate(self) -> None:
         d = Settings()
-        if not isinstance(self.voice_en, str) or not re.fullmatch(r"[a-z]{2}_\w+|custom", self.voice_en):
+        if not isinstance(self.voice_en, str) or not re.fullmatch(r"[a-z]{2}_\w+|custom|my:.{1,40}", self.voice_en):
             self.voice_en = d.voice_en
         if not isinstance(self.voice_fr, str) or not re.fullmatch(r"[a-z]{2}_\w+", self.voice_fr):
             self.voice_fr = d.voice_fr
@@ -104,6 +111,16 @@ class Settings:
             pass
         self.custom_blend = blend
         self.ocr_fallback = bool(self.ocr_fallback)
+        if self.engine not in ENGINES:
+            self.engine = d.engine
+        if self.style not in STYLES:
+            self.style = d.style
+        try:
+            self.style_intensity = min(1.0, max(0.0, float(self.style_intensity)))
+        except (TypeError, ValueError):
+            self.style_intensity = d.style_intensity
+        self.custom_style = str(self.custom_style or "")[:300]
+        self.show_window_at_start = bool(self.show_window_at_start)
 
 
 def rgba(hex_color: str) -> tuple[int, int, int, int]:

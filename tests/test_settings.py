@@ -46,3 +46,13 @@ def test_corrupt_file_is_kept_aside(tmp_path):
 def test_rgba():
     assert rgba("#FF960080") == (255, 150, 0, 128)
     assert rgba("#112233") == (17, 34, 51, 255)
+
+
+def test_style_and_window_settings(tmp_path):
+    p = tmp_path / "settings.json"
+    p.write_text(json.dumps({"style": "dreamy", "style_intensity": 3, "engine": "nope",
+                             "custom_style": "like a bedtime story", "voice_en": "my:Zoé"}), encoding="utf-8")
+    s = Settings.load(p)
+    assert (s.style, s.style_intensity, s.engine) == ("dreamy", 1.0, "kokoro")
+    assert s.custom_style == "like a bedtime story" and s.voice_en == "my:Zoé"
+    assert s.show_window_at_start is True

@@ -21,6 +21,7 @@ EN_VOICES = ["af_heart", "af_bella", "af_nicole", "af_sarah", "af_sky", "af_nova
              "am_michael", "am_fenrir", "am_puck", "bf_emma", "bf_isabella", "bm_george", "bm_fable"]
 FR_VOICES = ["ff_siwis"]
 CUSTOM = "custom"
+KOKORO_STYLE_PACE = {"neutral": 1.0, "dreamy": 0.85, "sexy": 0.88, "serious": 0.95, "engaging": 1.07}
 PREVIEW = {"en": "Hello! This is how I sound when I read to you.",
            "fr": "Bonjour ! Voici ma voix quand je vous fais la lecture."}
 
@@ -45,6 +46,8 @@ class Synth:
         self.voices = dict(DEFAULT_VOICES)
         self.speed = 1.0
         self.blend = {"a": "af_heart", "b": "af_bella", "weight": 0.5}
+        self.style = "neutral"
+        self.style_intensity = 0.5
         self._blend_cache: tuple | None = None
 
     def _pipeline(self, lang: str):
@@ -53,6 +56,13 @@ class Synth:
         if lang not in self._pipelines:
             self._pipelines[lang] = KPipeline(lang_code=LANG_CODES[lang], repo_id=REPO, model=self.model)
         return self._pipelines[lang]
+
+    def effective_speed(self) -> float:
+        """Kokoro has no tone control, so a style only changes its pace (dreamy and
+        sexy slower, engaging faster). Intensity 0.5 = the base factor, 1 = twice the change."""
+        base = KOKORO_STYLE_PACE.get(self.style, 1.0)
+        factor = 1 + (base - 1) * (2 * self.style_intensity)
+        return max(0.5, min(2.0, self.speed * factor))
 
     def _blend_voice(self, pipe):
         """weight * a + (1 - weight) * b, as a voice tensor Kokoro accepts directly."""
@@ -71,7 +81,7 @@ class Synth:
             if voice == CUSTOM:
                 voice = self._blend_voice(pipe)
             chunks, words, offset = [], [], 0.0
-            for r in pipe(text, voice=voice, speed=self.speed, split_pattern=None):
+            for r in pipe(text, voice=voice, speed=self.effective_speed(), split_pattern=None):
                 if r.audio is None:
                     continue
                 audio = r.audio.detach().cpu().numpy().astype(np.float32)
