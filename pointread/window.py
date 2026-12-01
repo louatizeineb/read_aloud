@@ -193,6 +193,8 @@ class VoicePage:
         h.addSpacing(10)
         h.addWidget(self.pace_label)
         cl.addLayout(h)
+        self.pace_note = QLabel("", objectName="muted", wordWrap=True)
+        cl.addWidget(self.pace_note)
         lay.addWidget(c)
 
         c, cl = card("Try it", "Type or paste any text and hear it with the current voice, pace and style.")
@@ -234,8 +236,17 @@ class VoicePage:
         self.engine.blockSignals(True)
         self.engine.setCurrentIndex(max(0, self.engine.findData(st.engine)))
         self.engine.blockSignals(False)
-        for w in (self.en_card, self.fr_card, self.pace_card):
+        for w in (self.en_card, self.fr_card):
             w.setVisible(not qwen)
+        if not qwen:
+            self.pace_note.setText("")
+        elif st.qwen_voice.startswith("my:"):
+            self.pace_note.setText("Your own voice reads at the pace of your recording: this slider has no "
+                                   "effect on it.")
+        else:
+            self.pace_note.setText("With Qwen, pace is approximate: it asks the voice to speak slower or faster "
+                                   "(about 0.9× to 1.35× its natural length), in steps.")
+        self.pace_note.setVisible(bool(self.pace_note.text()))
         self.qwen_card.setVisible(qwen)
         self.engine_note.setText(
             "Qwen3-TTS uses about 4.5 GB of GPU memory while loaded and reads at about 1.2× real time on an "

@@ -32,6 +32,12 @@ class Player:
         self._current: Clip | None = None
         self._events: collections.deque[tuple[str, Any]] = collections.deque()
         self.paused = False
+        # Gap counting: while a reading is in progress (expect_more), every audio callback
+        # that runs out of samples is a gap you can hear.
+        self.expect_more = False
+        self.gaps = 0
+        self.gap_s = 0.0
+        self._in_gap = False
         self._stream = sd.OutputStream(
             samplerate=samplerate, channels=1, dtype="float32",
             blocksize=512, callback=self._callback, latency="low",
@@ -49,6 +55,9 @@ class Player:
             self._current = None
             self._events.clear()
             self.paused = False
+
+    def reset_gaps(self) -> None:
+        self.gaps, self.gap_s, self._in_gap = 0, 0.0, False
 
     def set_paused(self, paused: bool) -> None:
         self.paused = paused
@@ -84,9 +93,15 @@ class Player:
             while written < frames:
                 if self._current is None:
                     if not self._queue:
+                        if self.expect_more:          # starved mid-reading: a gap
+                            if not self._in_gap:
+                                self.gaps += 1
+                                self._in_gap = True
+                            self.gap_s += (frames - written) / self.sr
                         break
                     self._current = self._queue.popleft()
                     self._events.append(("start", self._current.meta))
+                self._in_gap = False
                 c = self._current
                 n = min(frames - written, len(c.audio) - c.pos)
                 outdata[written:written + n, 0] = c.audio[c.pos:c.pos + n]

@@ -14,6 +14,22 @@ INSTRUCT = {
 }
 
 
+def pace_words(speed: float) -> str:
+    """Qwen has no speed control; pace words in the instruction steer it roughly.
+    Measured (spikes/bench/qwen_tuning.py, median of 5): "very slowly" 1.35x longer,
+    "slowly" 1.12x, "quickly" 0.96x, "very quickly" 0.88x. So the slider maps to
+    these steps, and the UI says it's approximate."""
+    if speed <= 0.75:
+        return "Speak very slowly."
+    if speed <= 0.9:
+        return "Speak slowly."
+    if speed >= 1.25:
+        return "Speak very quickly."
+    if speed >= 1.1:
+        return "Speak quickly."
+    return ""
+
+
 def instruction(style: str, intensity: float = 0.5, custom: str = "") -> str:
     """The instruction for a style at an intensity (0..1), plus the user's own words."""
     base = INSTRUCT.get(style, "")

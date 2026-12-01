@@ -163,6 +163,7 @@ class App:
         self.engines = EngineManager(self.settings, on_event=lambda ev, msg: self.bridge.engine_event.emit(ev, msg),
                                      log_dir=LOG_DIR)
         self._voice_failed = False
+        self._rates: dict = {}            # learned speaking rate (chars/s) per voice + style, for Qwen
         self.quitting = False
         self.session: Session | None = None
         self._sid = 0
@@ -365,9 +366,11 @@ class App:
         self.tick_timer.start()
 
     def _synth_loop(self, s: Session):
-        from .tts import Word, align_words
+        from .tts import DEFAULT_RATE_CPS, Word, align_words, estimated_spans, refine_spans, spans_in_chunk
         sr = self.player.sr
         live = lambda: self._sid == s.sid
+        self.player.reset_gaps()
+        t_start, sentences_done = time.time(), 0
         for i, sent in enumerate(s.sentences):
             while live() and self._queued_ahead(s, i) > 3:
                 time.sleep(0.05)
@@ -381,33 +384,60 @@ class App:
             spoken = clean_for_speech(sent.text, sent.lang)
             if sent.prefix:               # "First, …" for list items
                 spoken = f"{sent.prefix} {spoken}"
+            req = self.engines.request(spoken, sent.lang)
+            # Engines without word timestamps (Qwen): estimate them from the speaking rate
+            # learned on earlier sentences, per voice and style.
+            rate_key = (self.engines.name, req.get("voice"), req.get("style"), req.get("instruct"))
+            guessed = None
+            tags, pieces = [], []             # each chunk's span list (refined when the sentence is complete)
             t0, offset, first = time.time(), 0.0, True
             log.info("sentence %d/%d -> %s engine (%s, %d chars)", i + 1, len(s.sentences), self.engines.name,
                      self.engines.state, len(spoken))
             try:
-                for audio, words in self.engines.stream(self.engines.request(spoken, sent.lang),
-                                                        cancelled=lambda: not live()):
+                for audio, words in self.engines.stream(req, cancelled=lambda: not live()):
                     if not live():
                         return
                     if first:
                         log.info("sentence %d: first audio from the engine after %.2f s", i + 1, time.time() - t0)
                         first = False
-                    # word times are measured from the sentence start; each chunk gets its own slice
                     dur = len(audio) / sr
-                    spans = [(a, b_, ts - offset, te - offset)
-                             for a, b_, ts, te in align_words(sent.text, [Word(*w) for w in words])
-                             if offset <= ts < offset + dur]
+                    if words:   # real timings, measured from the sentence start
+                        spans = spans_in_chunk(align_words(sent.text, [Word(*w) for w in words]), offset, dur)
+                    else:
+                        if guessed is None:
+                            guessed = estimated_spans(sent.text, self._rates.get(rate_key, DEFAULT_RATE_CPS))
+                        spans = spans_in_chunk(guessed, offset, dur)
+                        tags.append((spans, offset, dur))
+                        pieces.append(audio)
                     self.player.enqueue(audio, meta=(s.sid, i, spans))
+                    self.player.expect_more = True     # from now on, running out of audio is a gap
                     offset += dur
             except Exception as e:
                 log.error("voice engine failed on a sentence: %s", e)
+                self.player.expect_more = False
                 self.bridge.call.emit(lambda: self.notify("PointRead", f"The voice stopped: {e}", warning=True))
                 return
+            if guessed is not None and pieces and live():
+                # the whole sentence exists now: better timings for the chunks not yet heard
+                refine_spans(tags, sent.text, spoken, np.concatenate(pieces), sr)
+                log.debug("word timings refined for sentence %d (%s)", i + 1,
+                          "before it plays" if s.current < i else "while it plays")
+            if guessed is not None and offset > 0.5:   # learn this voice's pace from what it really did
+                if guessed:
+                    log.debug("word estimate: last word ends at %.2f s, the sentence audio lasts %.2f s",
+                              guessed[-1][3], offset)
+                measured = len(sent.text) / max(0.3, offset - 0.12)
+                old = self._rates.get(rate_key)
+                self._rates[rate_key] = measured if old is None else 0.6 * old + 0.4 * measured
+            sentences_done += 1
             log.debug("synth %d chars in %.2fs -> %.2fs audio", len(sent.text), time.time() - t0, offset)
             if live():
                 self.player.enqueue(np.zeros(int(sr * pause), np.float32), meta=(s.sid, i, []))
         if live():
+            self.player.expect_more = False
             self.player.enqueue(chime(sr), meta=(s.sid, "end", []))
+            log.info("reading finished: %d sentences in %.0f s, %d gap(s) totalling %.2f s",
+                     sentences_done, time.time() - t_start, self.player.gaps, self.player.gap_s)
 
     def _queued_ahead(self, s: Session, i: int) -> int:
         return i - max(s.current, 0)
@@ -416,6 +446,7 @@ class App:
         had = self.session is not None
         self._sid += 1
         self.session = None
+        self.player.expect_more = False
         self.player.clear()
         self.overlay.clear("sentence", "word")
         if had and chime_:

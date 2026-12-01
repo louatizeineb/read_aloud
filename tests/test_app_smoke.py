@@ -11,6 +11,12 @@ class DummyPlayer:
     sr = 24_000
     paused = False
     busy = False
+    expect_more = False
+    gaps = 0
+    gap_s = 0.0
+
+    def reset_gaps(self):
+        self.gaps, self.gap_s = 0, 0.0
 
     def __init__(self, *a, **k):
         self.clips = []

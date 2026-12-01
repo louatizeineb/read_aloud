@@ -199,3 +199,27 @@
   - The real `App` wasn't covered by any test (a leftover signal hookup broke startup), so
     there's now an app smoke test.
 - Tests: 118, including 12 engine-process tests with the fake engine.
+
+## Issue #2: Qwen live reading
+- **First request after loading** was 0.83 s instead of 0.44 s (one-time setup on the first
+  real generation). The engine now does one short generation while loading: 0.44 s from the
+  first request (`spikes/bench/qwen_tuning.py`, 4 requests each way).
+- **Pace with Qwen:** it has no speed control, but pace words in the instruction steer it.
+  Medians of 5: "very slowly" 1.35× longer, "slowly" 1.12×, "quickly" 0.96×, "very quickly" 0.88×.
+  The slider maps to those steps for built-in speakers; the window says it's approximate,
+  and that it doesn't affect cloned voices (which take no instruction).
+- **Word highlight with Qwen** (no timestamps):
+  - While a sentence streams, words are placed from a speaking rate learned per voice and style.
+  - Once the sentence is complete, its timings are recomputed from the real audio (length,
+    speech bounds, pauses at punctuation) and written into the chunks already queued.
+  - Accuracy against Kokoro's true word timings (25 sentences, 354 words): median word-start
+    error 0.18 s (90th pct 0.54 s) from the finished audio, against 0.33 s (1.34 s) for the rate guess.
+  - Qwen generates ahead of playback, so 35 of 37 sentences got the refined timings before
+    being heard (the first one or two keep the rate guess).
+- **Gaps** are now counted by the player (audio callbacks that run dry mid-reading) and
+  logged per reading.
+- **#2's bar** (`spikes/qwen_long_read.py`, RTX 4060 Laptop, engaging style, Serena):
+  first audio 0.57 s; 74 sentences / 8.2 min of audio with **0 gaps**; engine first chunk per
+  sentence median 0.48 s, max 0.88 s. A second, 37-sentence run: 0.57 s, 0 gaps.
+- Not covered here: reading live with your own cloned voice (the 0.6B Base model) belongs to #4.
+- Tests: 124.

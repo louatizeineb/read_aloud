@@ -136,3 +136,26 @@ def test_hung_engine_is_killed_with_its_children(tmp_path):
     time.sleep(0.5)
     alive = [p.pid for p in tree if p.is_running() and p.status() != psutil.STATUS_ZOMBIE]
     assert alive == [], f"left running: {alive}"
+
+
+def test_pace_words_steps():
+    from pointread.styles import pace_words
+    assert [pace_words(s) for s in (0.5, 0.75, 0.85, 1.0, 1.1, 1.3, 2.0)] == [
+        "Speak very slowly.", "Speak very slowly.", "Speak slowly.", "", "Speak quickly.",
+        "Speak very quickly.", "Speak very quickly."]
+
+
+def test_qwen_request_carries_style_and_pace_but_not_for_clones(tmp_path):
+    from pointread.engines.manager import EngineManager
+    from pointread.settings import Settings
+    st = Settings(style="dreamy", style_intensity=0.5, speed=0.8, qwen_voice="qwen:Ryan")
+    m = EngineManager(st, on_event=lambda *a: None, log_dir=tmp_path)
+    m.client = type("C", (), {"name": "qwen"})()          # pretend Qwen is the engine
+    req = m.request("Hello there.", "en")
+    assert req["voice"] == "qwen:Ryan"
+    assert req["instruct"].startswith("Speak softly") and req["instruct"].endswith("Speak slowly.")
+    st.qwen_voice = "my:Zoe"
+    assert "instruct" not in m.request("Hello there.", "en")   # clones take no instruction
+    m.client.name = "kokoro"
+    k = m.request("Hello.", "en")
+    assert k["speed"] == 0.8 and k["voice"] == st.voice_en and "instruct" not in k

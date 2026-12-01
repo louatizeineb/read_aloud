@@ -73,6 +73,12 @@ class QwenEngine(Engine):
         self.progress(f"Loading Qwen3-TTS ({kind})…")
         self.model = FasterQwen3TTS.from_pretrained(MODELS[kind])
         self.model.warmup()
+        if kind == "custom":
+            # One real generation now, so the first sentence you hear doesn't pay for the
+            # remaining one-time setup: first audio 0.83 s -> 0.44 s (spikes/bench/qwen_tuning.py).
+            for _ in self.model.generate_custom_voice_streaming(text="Ready.", speaker="Serena",
+                                                                language="English", chunk_size=CHUNK):
+                pass
         self.kind = kind
         log.info("loaded %s", MODELS[kind])
 

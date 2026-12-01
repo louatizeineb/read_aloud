@@ -88,13 +88,14 @@ class EngineManager:
 
     # -- requests ---------------------------------------------------------------------
     def request(self, text: str, lang: str, voice: str | None = None) -> dict:
-        from ..styles import instruction
+        from ..styles import instruction, pace_words
         st = self.settings
         if self.name == "qwen":
             v = voice or st.qwen_voice
             req = {"text": text, "lang": lang, "voice": v, "style": st.style}
             if not v.startswith("my:"):         # built-in speakers follow written instructions
-                req["instruct"] = instruction(st.style, st.style_intensity, st.custom_style)
+                parts = (instruction(st.style, st.style_intensity, st.custom_style), pace_words(st.speed))
+                req["instruct"] = " ".join(p for p in parts if p)
             return req
         v = voice or (st.voice_en if lang == "en" else st.voice_fr)
         return {"text": text, "lang": lang, "voice": v, "speed": st.speed, "style": st.style,
