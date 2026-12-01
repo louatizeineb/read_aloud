@@ -168,3 +168,51 @@ def test_dates_en(raw, spoken):
 def test_caps_words_en():
     assert en("BREAKING NEWS from LONDON") == "Breaking NEWS from London"
     assert en("the HTML and HTTPS specs") == "the HTML and HTTPS specs"
+
+
+# --- units, ranges, symbols, paths seen in real chat text (issue reported 1 Dec) ---------
+
+@pytest.mark.parametrize("raw, spoken", [
+    ("capped at 45 W, so", "capped at 45 watts, so"),
+    ("first audio after 0.57 s here", "first audio after 0.57 seconds here"),
+    ("it took 12s to load", "it took 12 seconds to load"),
+    ("in the 1990s and the 80s", "in the 1990s and the 80s"),        # decades stay decades
+    ("unload after 10 min idle", "unload after 10 minutes idle"),
+    ("about 350ms later", "about 350 milliseconds later"),
+    ("1 s exactly", "1 second exactly"),
+    ("runs at 60 fps", "runs at 60 frames per second"),
+])
+def test_more_units_en(raw, spoken):
+    assert en(raw) == spoken
+
+
+@pytest.mark.parametrize("raw, spoken", [
+    ("about 1.2–1.5× real time", "about 1.2 to 1.5 times real time"),
+    ("between 19:52–20:02 yesterday", "between nineteen fifty-two to twenty oh two yesterday"),
+    ("wait 3-4 minutes", "wait 3 to 4 minutes"),
+    ("a 1920×1080 screen", "a 1920 by 1080 screen"),
+    ("it is 4x faster", "it is 4 times faster"),
+    ("RAM ≈2.3 GB", "RAM about 2.3 gigabytes"),
+    ("2.3 GB → 97 MB", "2.3 gigabytes to 97 megabytes"),
+    ("≥ 5 GB free", "at least 5 gigabytes free"),
+    ("On 2026-11-30 we", "On November thirtieth, twenty twenty-six we"),   # ISO dates still dates
+])
+def test_ranges_and_symbols_en(raw, spoken):
+    assert en(raw) == spoken
+
+
+def test_env_paths_and_glued_inline_code():
+    assert en(r"they're in%LOCALAPPDATA%\PointRead\logs. Done") == "they're in logs. Done"
+    assert en("the app;engine-kokoro is") == "the app; engine-kokoro is"
+    assert en("set %APPDATA% first") == "set app data first"
+    assert en(r"open $env:LOCALAPPDATA\PointRead\logs\pointread.log now") == "open pointread dot log now"
+
+
+@pytest.mark.parametrize("raw, spoken", [
+    ("limité à 45 W.", "limité à 45 watts."),
+    ("après 0,57 s.", "après 0,57 secondes."),
+    ("entre 1,2–1,5× le temps réel", "entre 1,2 à 1,5 fois le temps réel"),
+    ("il reste ≈8 Go", "il reste environ 8 gigaoctets"),
+])
+def test_units_ranges_fr(raw, spoken):
+    assert fr(raw) == spoken

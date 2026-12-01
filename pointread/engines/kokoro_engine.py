@@ -13,6 +13,7 @@ class KokoroEngine(Engine):
 
     def __init__(self, progress):
         super().__init__(progress)
+        # Not forced offline: Kokoro fetches extra voices on demand when you pick them.
         from .. import tts
         voices = ["af_heart", "ff_siwis", "af_bella"]
         missing = tts.missing_files(voices)

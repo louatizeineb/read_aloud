@@ -158,3 +158,47 @@ def test_hard_breaks_stay():
     blocks = [raw[a:b] for a, b in __import__("pointread.text", fromlist=["x"]).logical_blocks(raw)]
     assert blocks == ["Ingredients:", "• Two eggs", "• Some milk", "The end of one paragraph",
                       "Next Paragraph Title", "Body text here."]
+
+
+CHAT = """Here is how to check the logs.
+Copy
+Fork from here
+Pin as chapter
+Read aloud
+19 hours ago
+Ran 2 commands
+Created qwen_stress.py, ran a command
+Show more
+12s
+More options for Project work resumed
+The answer continues in this paragraph."""
+
+
+def test_chat_app_interface_text_is_skipped():
+    kept = [s.text for s in split_sentences(CHAT) if not s.skip]
+    assert kept == ["Here is how to check the logs.", "The answer continues in this paragraph."]
+
+
+MIXED = """Logs are written to a folder.
+.venv\\Scripts\\python -m pointread --quit
+%LOCALAPPDATA%\\PointRead\\logs
+| Measure | Before | Now |
+|---|---|---|
+| App RAM | 2.3 GB | 97 MB |
+def stop(self):
+    self._sid += 1
+The reader keeps going after all of that."""
+
+
+def test_code_tables_and_commands_become_blocks_and_reading_goes_on():
+    from pointread.text import line_kind
+    sents = split_sentences(MIXED)
+    kinds = [(s.kind, s.text.splitlines()[0][:20]) for s in sents]
+    assert kinds == [("text", "Logs are written to "), ("code", ".venv\\Scripts\\python"),
+                     ("table", "| Measure | Before |"), ("code", "def stop(self):"),
+                     ("text", "The reader keeps goi")]
+    assert line_kind("Import the data before you start.") == "text"       # prose that starts like code
+    assert line_kind("for the next few minutes, wait.") == "text"
+    assert line_kind("    x = compute(a, b)") == "code"
+    for s in sents:
+        assert MIXED[s.start:s.end] == s.text

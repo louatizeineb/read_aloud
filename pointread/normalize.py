@@ -49,7 +49,38 @@ def _path(m: re.Match, dot: str) -> str:
 
 
 _EMAIL = re.compile(r"\b([\w.+-]+)@([\w-]+(?:\.[\w-]+)+)\b")
-_WIN_PATH = re.compile(r"\b[A-Za-z]:\\(?:[^\\\s]+\\)*(?P<name>[^\\\s]+)")
+# C:\Users\x\file.txt, %LOCALAPPDATA%\PointRead\logs, $env:TEMP\a.wav  -> read by their last part
+_WIN_PATH = re.compile(r"(?:\b[A-Za-z]:|%\w+%|\$env:\w+)\\(?:[^\\\s]+\\)*(?P<name>[^\\\s]*[^\\\s.,;:!?)])")
+_ENV_VARS = {"LOCALAPPDATA": "local app data", "APPDATA": "app data", "USERPROFILE": "user profile",
+             "PROGRAMFILES": "program files", "TEMP": "temp", "TMP": "temp", "WINDIR": "windows",
+             "SYSTEMROOT": "windows", "HOMEPATH": "home"}
+_ENV_ALONE = re.compile(r"(?:%(\w+)%|\$env:(\w+))")
+# Inline code glued to the words around it (Chromium joins elements without spaces):
+# "they're in%LOCALAPPDATA%", "the app;engine-kokoro.log"
+_GLUED = [(re.compile(r"(?<=[a-z])(?=%\w+%|\$env:)"), " "), (re.compile(r"(?<=[A-Za-z\)])([;,])(?=[A-Za-z])"), r"\1 ")]
+# 1.2–1.5x, 19:52–20:02, 3-4 minutes  ->  "to"
+_RANGES = [re.compile(r"(\d)\s*[–—]\s*(?=\d)"),            # 1.2–1.5, 19:52–20:02
+           re.compile(r"(?<![\w-])(\d{1,3})-(?=\d{1,3}\b(?!-))"),         # 3-4 minutes (not 2026-11-30: dates go first)
+           re.compile(r"(\d) - (?=\d)")]                     # 10 - 20
+
+
+def _ranges(t: str, word: str) -> str:
+    for rx in _RANGES:
+        t = rx.sub(lambda m: f"{m.group(1)} {word} ", t)
+    return t
+_SYMBOLS = [
+    (re.compile(r"(\d)\s?[×x]\s?(\d)"), r"\1 by \2"),           # 1920×1080
+    (re.compile(r"(\d)\s?[×x](?![\w])"), r"\1 times"),           # 1.5× / 4x faster
+    (re.compile(r"[≈~]\s?(?=[\d$€£])"), "about "),
+    (re.compile(r"\s?→\s?"), " to "),
+    (re.compile(r"\s?±\s?"), " plus or minus "),
+    (re.compile(r"≥\s?"), "at least "),
+    (re.compile(r"≤\s?"), "at most "),
+    (re.compile(r"<\s?(?=\d)"), "less than "),
+    (re.compile(r">\s?(?=\d)"), "more than "),
+]
+# Seconds need care: "0.57 s" and "12s" are seconds, "the 1990s" / "80s" are decades.
+_SECONDS = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)(\s?)(s|sec|secs)(?![\w/])")
 _NIX_PATH = re.compile(r"(?<![\w/])(?:~|\.{1,2})?/(?:[\w.-]+/)+(?P<name>[\w.-]+)")
 _TLDS = "com|org|net|io|fr|edu|gov|dev|ai|uk|de|eu|be|ca|ch"
 _DOMAIN = re.compile(rf"\b((?:[a-z0-9-]+\.)+)({_TLDS})\b")
@@ -72,6 +103,11 @@ _UNITS_EN = {
     "MB": ("megabyte", "megabytes"), "KB": ("kilobyte", "kilobytes"), "kB": ("kilobyte", "kilobytes"),
     "ms": ("millisecond", "milliseconds"), "kW": ("kilowatt", "kilowatts"),
     "L": ("liter", "liters"),
+    "W": ("watt", "watts"), "min": ("minute", "minutes"), "mins": ("minute", "minutes"),
+    "h": ("hour", "hours"), "hr": ("hour", "hours"), "hrs": ("hour", "hours"),
+    "fps": ("frame per second", "frames per second"), "px": ("pixel", "pixels"),
+    "dB": ("decibel", "decibels"), "Mbps": ("megabit per second", "megabits per second"),
+    "Gbps": ("gigabit per second", "gigabits per second"),
     "°C": ("degree Celsius", "degrees Celsius"), "°F": ("degree Fahrenheit", "degrees Fahrenheit"),
 }
 _UNIT_KEYS = sorted(_UNITS_EN, key=len, reverse=True)
@@ -154,13 +190,36 @@ def _caps_word(m: re.Match) -> str:
     return w.capitalize() if len(re.findall(r"[AEIOUY]", w)) >= 2 else w
 
 
+def _seconds(m: re.Match, one: str = "second", many: str = "seconds") -> str:
+    n, space = m.group(1), m.group(2)
+    if not space and m.group(3) == "s" and n.endswith("0") and "." not in n:
+        before = m.string[:m.start()]
+        if len(n) == 4 or re.search(r"(?:\bthe\s|['’])$", before, re.I):
+            return m.group()               # "1990s", "the 80s", "'80s": decades, not seconds
+    return f"{n} {one if n == '1' else many}"
+
+
+def common_cleanup(t: str, dot: str = "dot") -> str:
+    """Rules shared by English and French: glued inline code, paths, symbols, ranges."""
+    for rx, rep in _GLUED:
+        t = rx.sub(rep, t)
+    t = _WIN_PATH.sub(lambda m: _path(m, dot), t)
+    t = _ENV_ALONE.sub(lambda m: _ENV_VARS.get((m.group(1) or m.group(2)).upper(),
+                                                (m.group(1) or m.group(2)).lower()), t)
+    return t
+
+
 def normalize_en(t: str) -> str:
     t = _EMAIL.sub(lambda m: _email(m, "at", "dot"), t)
-    t = _WIN_PATH.sub(lambda m: _path(m, "dot"), t)
+    t = common_cleanup(t, "dot")
     t = _NIX_PATH.sub(lambda m: _path(m, "dot"), t)
     t = _DOMAIN.sub(lambda m: m.group(1).replace(".", " dot ") + m.group(2), t)
     t = _ISO_DATE.sub(_iso_date_en, t)
+    t = _ranges(t, "to")
+    for rx, rep in _SYMBOLS:
+        t = rx.sub(rep, t)
     t = _TIME_EN.sub(_time_en, t)
+    t = _SECONDS.sub(_seconds, t)
     t = _DAY_MONTH.sub(_day_month, t)
     t = _MONTH_DAY.sub(_month_day, t)
     t = _MONTH_ABBR_YEAR.sub(lambda m: _month(m.group(1)) + " ", t)
@@ -221,10 +280,40 @@ def _date_fr(m: re.Match) -> str:
     return f"{'premier' if d == 1 else d} {_MONTHS_FR[mo - 1]} {y}"
 
 
+_UNITS_FR = {
+    "W": ("watt", "watts"), "kW": ("kilowatt", "kilowatts"), "ms": ("milliseconde", "millisecondes"),
+    "min": ("minute", "minutes"), "Go": ("gigaoctet", "gigaoctets"), "Mo": ("mégaoctet", "mégaoctets"),
+    "To": ("téraoctet", "téraoctets"), "GB": ("gigaoctet", "gigaoctets"), "MB": ("mégaoctet", "mégaoctets"),
+    "fps": ("image par seconde", "images par seconde"),
+}
+_UNIT_FR_RE = re.compile(r"(?<![\w.,])(-?\d[\d\s]*(?:[.,]\d+)?)\s?(" + "|".join(sorted(_UNITS_FR, key=len, reverse=True))
+                         + r")(?![\w/])")
+_SECONDS_FR = re.compile(r"(?<![\w.,])(\d+(?:[.,]\d+)?)(\s?)(s|sec)(?![\w/])")
+_SYMBOLS_FR = [
+    (re.compile(r"(\d)\s?[×x]\s?(\d)"), r"\1 par \2"),
+    (re.compile(r"(\d)\s?[×x](?![\w])"), r"\1 fois"),
+    (re.compile(r"[≈~]\s?(?=[\d$€£])"), "environ "),
+    (re.compile(r"\s?→\s?"), " à "),
+    (re.compile(r"\s?±\s?"), " plus ou moins "),
+    (re.compile(r"≥\s?"), "au moins "),
+    (re.compile(r"≤\s?"), "au plus "),
+]
+
+
+def _unit_fr(m: re.Match) -> str:
+    n, (one, many) = m.group(1).strip(), _UNITS_FR[m.group(2)]
+    return f"{n} {one if n in ('1', '0', '0,5') else many}"
+
+
 def normalize_fr(t: str) -> str:
     t = _EMAIL.sub(lambda m: _email(m, "arobase", "point"), t)
-    t = _WIN_PATH.sub(lambda m: _path(m, "point"), t)
+    t = common_cleanup(t, "point")
     t = _NIX_PATH.sub(lambda m: _path(m, "point"), t)
+    t = _ranges(t, "à")
+    for rx, rep in _SYMBOLS_FR:
+        t = rx.sub(rep, t)
+    t = _UNIT_FR_RE.sub(_unit_fr, t)
+    t = _SECONDS_FR.sub(lambda m: _seconds(m, "seconde", "secondes"), t)
     t = _DOMAIN.sub(lambda m: m.group(1).replace(".", " point ") + m.group(2), t)
     t = _DATE_FR.sub(_date_fr, t)
     t = _MONEY_FR.sub(_money_fr, t)

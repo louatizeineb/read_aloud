@@ -43,22 +43,73 @@ _MARKER = re.compile(r"^[ \t]*(?:[•◦▪‣·∙●○■□–—*-]|\d{1,3}
 _HARD_END = re.compile(r"[.!?…:;][\"'”’»)\]]*$")
 
 
-def logical_blocks(raw: str) -> list[tuple[int, int]]:
-    """(start, end) of each paragraph-like block in `raw`.
+# Lines that aren't prose: they are never joined with the text around them, and a
+# run of them becomes one block that is skipped with a soft tick (issue reported 1 Dec:
+# reading stopped or garbled at code blocks, tables and command lines in chat apps).
+_TABLE_LINE = re.compile(r"^\s*\|.*\|\s*$|^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$|^[^\t]*\t[^\t]*\t")
+_CODE_START = re.compile(
+    r"^\s*(?:def |class |import \w|from [\w.]+ import |return\b|elif |else:|try:|except\b|finally:|"
+    r"for \w+ in .+:|while .+:|if .+:\s*$|const |let |var |function\b|public |private |#include|"
+    r"@\w+|\}|\{|</?\w+[ >])")
+_COMMAND = re.compile(
+    r"^\s*(?:PS [A-Za-z]:\\[^>]*>|\$ |> |&\s*['\"]|\.?\.?[\\/]?\.?venv[\\/]|"
+    r"(?:python|py|pip|git|npm|npx|node|cd|dir|ls|powershell|pwsh|winget|choco|conda|curl|wget|docker|"
+    r"cargo|make|gh|nvidia-smi|notepad|explorer|start|code|type|cat|echo|set|export|sudo|apt|brew)"
+    r"(?:\.exe)?\s+\S|[A-Z][a-z]+-[A-Z][A-Za-z]+\b)")    # ... and PowerShell Verb-Noun commands
+_PATH_LINE = re.compile(r"^\s*(?:[A-Za-z]:|%\w+%|\$env:\w+|~|\.{1,2})?[\\/][^\s]*\s*$|^\s*(?:[A-Za-z]:|%\w+%)\\[^\s]*\s*$")
+
+
+def line_kind(line: str) -> str:
+    """"table", "code" or "text" for one line of captured text."""
+    s = line.strip()
+    if not s:
+        return "text"
+    if _norm_line(s) in _CLUTTER or _CLUTTER_LINE.match(s):
+        return "clutter"                       # interface text: its own block, never joined, skipped
+    if _TABLE_LINE.search(line):
+        return "table"
+    if _COMMAND.match(s) or _PATH_LINE.match(s) or _CODE_START.match(s) or looks_like_code(s):
+        return "code"
+    if (line.startswith("    ") or line.startswith("\t")) and re.search(r"[=(){};]", s):
+        return "code"                          # indented code
+    return "text"
+
+
+def blocks_with_kinds(raw: str, regions=None) -> list[tuple[int, int, str]]:
+    """(start, end, kind) of each paragraph-like block in `raw`; kind is "text",
+    "code" or "table".
 
     Some apps (PDF viewers above all) give text with a line break at the end of
     every *visual* line. Those soft breaks are joined back, so a sentence that
     wraps isn't cut in two (which would mean a pause, or even a "heading").
     A break stays hard after sentence punctuation, before a list bullet, at a
-    blank line, and after a short line (headings, list items, last lines).
+    blank line, after a short line (headings, list items, last lines), and
+    around code, table and command lines; consecutive such lines form one block.
     """
     lines = [(m.start(), m.end()) for m in re.finditer(r"[^\r\n]+", raw) if raw[m.start():m.end()].strip()]
     if not lines:
         return []
-    lengths = sorted(len(raw[a:b].strip()) for a, b in lines if len(raw[a:b].strip()) >= 20)
+    kinds = [line_kind(raw[a:b]) for a, b in lines]
+    for i, (a, b) in enumerate(lines):
+        # the app said this is inside a table / code block (capture.structure_regions)
+        hit = next((k for ra, rb, k in (regions or ()) if ra <= a < rb), None)
+        if hit:
+            kinds[i] = hit
+        elif i and kinds[i - 1] == "code" and kinds[i] == "text" and not _HARD_END.search(raw[a:b].strip()) \
+                and re.search(r"[\\$=]|--\w|\w\(\)", raw[a:b]):
+            kinds[i] = "code"                  # the next line of a code block (a path, $var, --flag, x = y)
+    lengths = sorted(len(raw[a:b].strip()) for (a, b), k in zip(lines, kinds) if k == "text"
+                     and len(raw[a:b].strip()) >= 20)
     typical = lengths[int(0.8 * (len(lengths) - 1))] if len(lengths) >= 3 else None
-    blocks = [list(lines[0])]
-    for (a, b) in lines[1:]:
+    blocks = [[lines[0][0], lines[0][1], kinds[0]]]
+    for (a, b), kind in zip(lines[1:], kinds[1:]):
+        prev_kind = blocks[-1][2]
+        if kind != "text" or prev_kind != "text":
+            if kind in ("code", "table") and kind == prev_kind:
+                blocks[-1][1] = b              # the next line of the same code block / table
+            else:
+                blocks.append([a, b, kind])
+            continue
         prev = raw[blocks[-1][0]:blocks[-1][1]]
         last_line = prev.splitlines()[-1].strip()
         nxt = raw[a:b].strip()
@@ -72,18 +123,29 @@ def logical_blocks(raw: str) -> list[tuple[int, int]]:
         if soft:
             blocks[-1][1] = b
         else:
-            blocks.append([a, b])
+            blocks.append([a, b, kind])
     return [tuple(x) for x in blocks]
 
 
-def split_sentences(raw: str, analyze: bool = True) -> list[Sentence]:
+def logical_blocks(raw: str, regions=None) -> list[tuple[int, int]]:
+    """(start, end) of each block (see blocks_with_kinds)."""
+    return [(a, b) for a, b, _ in blocks_with_kinds(raw, regions)]
+
+
+def split_sentences(raw: str, analyze: bool = True, regions=None) -> list[Sentence]:
     """Split raw text into sentences, breaking at paragraph-like blocks
     (headings, list items, paragraphs; soft line wraps are joined). With
     `analyze`, also marks headings, list items, clutter and language."""
     out: list[Sentence] = []
     items: set[int] = set()
-    for bi, (b_start, b_end) in enumerate(logical_blocks(raw)):
+    for bi, (b_start, b_end, bkind) in enumerate(blocks_with_kinds(raw, regions)):
         btext = raw[b_start:b_end]
+        if bkind != "text":                  # code block / table (one tick) or interface text (skipped)
+            _add(out, raw, b_start, b_end)
+            if out and out[-1].start >= b_start:
+                out[-1].block, out[-1].kind, out[-1].block_end = bi, bkind, True
+                out[-1].skip = bkind == "clutter"
+            continue
         first = len(out)
         marker = _MARKER.match(btext)
         pos = marker.end() if marker else 0   # the bullet itself is neither read nor lit
@@ -128,6 +190,26 @@ _CLUTTER = {
     "partager", "s'abonner", "abonnez-vous", "se connecter", "connexion", "publicité",
     "lire la suite", "voir plus", "tout accepter", "tout refuser", "fermer", "rechercher",
 }
+# Interface text of chat apps and editors (seen in the Claude app's UI Automation text):
+# button labels, relative times, tool-call summaries, task states.
+_CLUTTER.update({
+    "copy", "copy code", "copied", "fork from here", "pin as chapter", "read aloud", "show more", "show less",
+    "load later messages", "load earlier messages", "load more messages", "retry", "regenerate", "edit",
+    "thumbs up", "thumbs down", "good response", "bad response", "share", "new chat", "new", "hide sidebar",
+    "show sidebar", "back", "forward", "terminal", "browser", "files", "changes", "navigation", "view options",
+    "session rail", "group and sort", "done", "not done", "in progress", "pending", "stop", "send",
+    "attach", "attach files", "scroll to bottom", "jump to latest",
+})
+_CLUTTER_LINE = re.compile(
+    r"^(?:\d+\s*(?:s|sec|secs|seconds?|m|min|mins|minutes?|h|hrs?|hours?|d|days?)(?: ago)?"
+    r"|(?:about |almost |over )?(?:an?|one|\d+) (?:second|minute|hour|day|week|month|year)s? ago"
+    r"|yesterday|today|just now|edited|\d+ added, \d+ removed"
+    r"|more options\b.*"
+    r"|(?:ran|read|edited|created|searched|wrote|updated|deleted|viewed|fetched|listed|opened)\b.{0,80}"
+    r"\b(?:commands?|files?|pages?|results?|lines?|tabs?|sites?)"
+    r")$", re.I)
+
+
 _CLUTTER_SENTENCE = re.compile(
     r"\b(we use cookies|this (site|website) uses cookies|accept (all )?cookies|"
     r"nous utilisons des cookies|ce site utilise des cookies)\b", re.I)
@@ -160,14 +242,15 @@ def _mark_structure(out: list[Sentence], items: set[int]) -> None:
         line = " ".join(s.text for s in sents)
         key = _norm_line(line)
         short = len(line) <= 40 and len(line.split()) <= 6
-        if key in _CLUTTER or (short and counts[key] >= 3) or any(_CLUTTER_SENTENCE.search(s.text) for s in sents):
+        if key in _CLUTTER or _CLUTTER_LINE.match(line.strip()) or (short and counts[key] >= 3) or any(_CLUTTER_SENTENCE.search(s.text) for s in sents):
             for s in sents:
                 s.skip = True
 
     # Headings: a short single-sentence line with no closing punctuation, followed by more text.
     for n, b in enumerate(order):
         sents = blocks[b]
-        if b in items or len(sents) != 1 or sents[0].skip or n == len(order) - 1:
+        if (b in items or len(sents) != 1 or sents[0].skip or n == len(order) - 1
+                or sents[0].kind in ("code", "table")):
             continue
         t = sents[0].text
         if len(t) <= 80 and len(t.split()) <= 12 and not re.search(r"[.!?…,;\"”»]$", t):

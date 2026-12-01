@@ -126,6 +126,8 @@ def main(argv=None) -> int:
     sys.stdout = sys.stderr            # keep stdout clean for frames
     logging.basicConfig(level=logging.INFO, stream=sys.stderr,
                         format=f"%(asctime)s [{argv[0]} engine] %(levelname)s %(name)s: %(message)s")
+    from .base import raise_priority
+    raise_priority()
     code = serve(argv[0], inp, out)
     sys.stderr.flush()
     os._exit(code)                     # don't wait for library threads

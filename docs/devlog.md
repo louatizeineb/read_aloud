@@ -244,3 +244,30 @@
   dreamy; built-in Qwen voices only; your own voice is never overridden.
 - Listening check (`out/bench/style_final/index.html`): the user confirmed the styles sound right and the accents are unaffected.
 - Tests: 125.
+
+## Reading past code, tables and chat clutter; units and symbols (1 Dec)
+- **Reported:** reading stopped at a code block in the Claude app ("...logs go" and nothing
+  after), "45 W" was read as "W", times were read wrong.
+- **Why it stopped:** the captured text carried code lines, table cells and the chat app's own
+  buttons ("Copy", "Fork from here", "3 hours ago", "Ran 2 commands"), and one sentence the
+  engine choked on ended the whole reading.
+- **Now:** every line gets a kind (text, code, table, clutter). Code and table runs become one
+  block, played as a single soft tick; clutter is dropped; prose around them is never joined
+  with them. Commands (`python ...`, `notepad $env:...`, PowerShell Verb-Noun), paths and the
+  line after a code line with `$`, `=`, `--flag` count as code.
+- **App structure:** tables come from UI Automation (Chromium exposes `<table>` as a Table
+  element), worked around a uiautomation bug in `RangeFromChild`. Chrome does not expose
+  `<pre><code>` as "code" elements, so code blocks rely on the text rules (they catch them).
+- **Engine errors:** a failing sentence is logged and skipped; three in a row stop the reading.
+- **Normalizer (EN/FR):** units (W, min, h, fps, px, dB, Mbps...), ranges ("2-4" → "2 to 4",
+  "à" in French), symbols (×, ≈, ~, →, ±, ≥, ≤), seconds ("12 s", decades kept: "1990s"),
+  Windows paths and env vars read as their last name ("...\logs" → "logs").
+- **Checked:** Chrome page with prose, code, a table, code, prose: both paragraphs after the
+  blocks are read ("It runs at 45 watts for 12 seconds."); the Claude window text plan skips the
+  interface and reads units right.
+- **Known limit:** the Claude app renders only part of a long chat ("Load later messages"), so
+  reading ends where the rendered text ends.
+- Also in this change (Qwen latency work, continuing): models load offline when cached
+  (20.5 s → 15.8 s), engine processes run at above-normal priority. `spikes/qwen_stress.py`:
+  1.65× real time normally, 1.60× under CPU load, 1.10× under GPU load, 0 gaps each.
+- Tests: 151.

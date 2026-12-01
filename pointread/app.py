@@ -18,6 +18,7 @@ os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")  # Windows without
 import ctypes
 import logging
 import queue
+import re
 import sys
 import threading
 import time
@@ -142,7 +143,8 @@ class Session:
     def __init__(self, sid: int, target: capture.Target):
         self.sid = sid
         self.target = target
-        self.sentences = [x for x in split_sentences(target.text) if not x.skip]  # clutter dropped
+        self.sentences = [x for x in split_sentences(target.text, regions=target.regions)
+                          if not x.skip]  # clutter dropped; tables / code blocks become ticks
         self.current = -1
         self.word_span: tuple[int, int] | None = None
         self.last_refresh = 0.0           # monotonic time of the last box re-query
@@ -370,20 +372,22 @@ class App:
         sr = self.player.sr
         live = lambda: self._sid == s.sid
         self.player.reset_gaps()
-        t_start, sentences_done = time.time(), 0
+        t_start, sentences_done, failures = time.time(), 0, 0
         for i, sent in enumerate(s.sentences):
             while live() and self._queued_ahead(s, i) > 3:
                 time.sleep(0.05)
             if not live():
                 return
             pause = pause_after(s.sentences, i)
-            if looks_like_code(sent.text):
+            if sent.kind in ("code", "table") or looks_like_code(sent.text):   # one soft tick, then go on
                 self.player.enqueue(np.concatenate([_tick(sr), np.zeros(int(sr * pause), np.float32)]),
                                     meta=(s.sid, i, []))
                 continue
             spoken = clean_for_speech(sent.text, sent.lang)
             if sent.prefix:               # "First, …" for list items
                 spoken = f"{sent.prefix} {spoken}"
+            if not re.search(r"\w", spoken):
+                continue                  # nothing speakable left after cleanup: never send it
             req = self.engines.request(spoken, sent.lang)
             # Engines without word timestamps (Qwen): estimate them from the speaking rate
             # learned on earlier sentences, per voice and style.
@@ -413,10 +417,17 @@ class App:
                     self.player.expect_more = True     # from now on, running out of audio is a gap
                     offset += dur
             except Exception as e:
-                log.error("voice engine failed on a sentence: %s", e)
-                self.player.expect_more = False
-                self.bridge.call.emit(lambda: self.notify("PointRead", f"The voice stopped: {e}", warning=True))
-                return
+                # One bad sentence must not end the whole reading: skip it and go on (a crashed
+                # engine restarts on the next request). Only repeated failures stop.
+                failures += 1
+                log.error("voice engine failed on sentence %d (%d in a row): %s", i + 1, failures, e)
+                if failures >= 3 or not live():
+                    self.player.expect_more = False
+                    msg = f"The voice stopped: {e}"
+                    self.bridge.call.emit(lambda: self.notify("PointRead", msg, warning=True))
+                    return
+                continue
+            failures = 0
             if guessed is not None and pieces and live():
                 # the whole sentence exists now: better timings for the chunks not yet heard
                 refine_spans(tags, sent.text, spoken, np.concatenate(pieces), sr)

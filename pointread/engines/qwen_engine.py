@@ -32,6 +32,11 @@ LANGS = {"en": "English", "fr": "French"}
 SPEAKERS = ["Ryan", "Aiden", "Serena", "Vivian", "Uncle_Fu", "Dylan", "Eric", "Ono_Anna", "Sohee"]
 CHUNK = 8          # codec frames per chunk (~0.67 s): first audio ~0.5 s
 NEEDS_GB = 4.8     # measured peak with the 1.7B model: 4.5 GB, plus headroom
+# Every file a model needs: only when all are on disk is it safe to load offline.
+MODEL_FILES = ["config.json", "generation_config.json", "merges.txt", "model.safetensors",
+               "preprocessor_config.json", "tokenizer_config.json", "vocab.json",
+               "speech_tokenizer/config.json", "speech_tokenizer/configuration.json",
+               "speech_tokenizer/model.safetensors", "speech_tokenizer/preprocessor_config.json"]
 
 
 def voices_dir() -> Path:
@@ -44,6 +49,9 @@ class QwenEngine(Engine):
 
     def __init__(self, progress):
         super().__init__(progress)
+        from .base import offline_if_cached
+        if offline_if_cached({repo: MODEL_FILES for repo in MODELS.values()}):
+            log.info("models are on disk: loading without asking huggingface.co")
         import torch
         if not torch.cuda.is_available():
             raise RuntimeError("Qwen3-TTS needs an NVIDIA GPU with CUDA (torch.cuda is not available)")

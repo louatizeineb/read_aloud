@@ -20,6 +20,7 @@ import re
 from dataclasses import dataclass, field
 
 import uiautomation as auto
+import uiautomation.uiautomation  # noqa: F401  (raw UIA client for FindAll)
 
 log = logging.getLogger(__name__)
 
@@ -46,6 +47,7 @@ class Target:
     owner: object | None = field(default=None, repr=False)  # element whose box is the visible area
     hwnd: int = 0                                           # its top-level window
     ocr_words: list | None = field(default=None, repr=False)  # OCR mode: word boxes from a screenshot
+    regions: list = field(default_factory=list)            # [(start, end, "table"|"code")] in text
     lang: str | None = None                                 # language hint (OCR engine)
     _cursor: object | None = field(default=None, repr=False)
     _cursor_off: int = 0
@@ -364,7 +366,7 @@ def read_from_point(x: int, y: int, max_chars: int = 30_000, ocr: bool = True) -
         if not text.strip():  # e.g. an image inside a browser document
             return _no_text(ctrl, x, y, ocr)
         return Target(text=text, pattern=pattern, base=rng, app=_app_name(owner),
-                      owner=owner, hwnd=_top_hwnd(owner))
+                      owner=owner, hwnd=_top_hwnd(owner), regions=structure_regions(owner, pattern, rng, text))
     except Exception as e:
         log.warning("read_from_point failed: %s", e)
         return _no_text(ctrl, x, y, ocr)
@@ -383,7 +385,8 @@ def read_visible(x: int, y: int, max_chars: int = 30_000, ocr: bool = True) -> T
         rng = visible[0].Clone()
         rng.MoveEndpointByRange(auto.TextPatternRangeEndpoint.End, pattern.DocumentRange,
                                 auto.TextPatternRangeEndpoint.End, waitTime=W)
-        return Target(text=rng.GetText(max_chars), pattern=pattern, base=rng, app=_app_name(owner),
+        text = rng.GetText(max_chars)
+        return Target(text=text, pattern=pattern, base=rng, app=_app_name(owner), regions=structure_regions(owner, pattern, rng, text),
                       owner=owner, hwnd=_top_hwnd(owner))
     except Exception as e:
         log.warning("read_visible failed: %s", e)
@@ -486,3 +489,52 @@ def ocr_sentence_start(page, x: int, y: int) -> int:
     sents = split_sentences(page.text, analyze=False)
     hit = next((s for s in sents if s.end > word.start), None)
     return hit.start if hit else word.start
+
+
+# --- structure: tables and code blocks inside the captured text --------------------------
+
+MAX_CODE_ELEMENTS = 300
+
+
+def structure_regions(owner, pattern, rng, text: str) -> list[tuple[int, int, str]]:
+    """Where tables and code blocks sit in `text`, from the app's own structure (Chromium
+    exposes <table> as a Table element and <pre><code> as a group holding only a "code"
+    element). The splitter turns each into one block skipped with a soft tick, so reading
+    goes on after it. Inline code inside a sentence is kept. Best effort: [] on any error."""
+    found: list[tuple[int, int, str]] = []
+    try:
+        elements = [(c, "table") for c in (rng.GetChildren() or []) if c.ControlTypeName == "TableControl"]
+        uia = auto.uiautomation._AutomationClient.instance().IUIAutomation
+        cond = uia.CreatePropertyCondition(auto.PropertyId.LocalizedControlTypeProperty, "code")
+        arr = owner.Element.FindAll(4, cond)          # TreeScope_Descendants
+        for i in range(min(arr.Length if arr else 0, MAX_CODE_ELEMENTS)):
+            code = auto.Control.CreateControlFromElement(arr.GetElement(i))
+            parent = code.GetParentControl()
+            if parent is None:
+                continue
+            kids = parent.GetChildren()
+            if kids and all((k.LocalizedControlType or "") == "code" for k in kids):
+                elements.append((parent, "code"))     # a code block, not inline code
+    except Exception as e:
+        log.debug("structure scan failed: %s", e)
+        return found
+    seen = set()
+    for el, kind in elements:
+        try:
+            sub = _range_from_child(pattern, el).GetText(200_000)
+        except Exception:
+            continue
+        sub = sub.strip()
+        if len(sub) < 2 or sub in seen:
+            continue
+        seen.add(sub)
+        start = text.find(sub)
+        if start >= 0:
+            found.append((start, start + len(sub), kind))
+    return sorted(found)
+
+
+def _range_from_child(pattern, el):
+    """TextPattern.RangeFromChild. uiautomation's own wrapper passes the class's Element
+    property instead of the child's (AttributeError), so call the raw COM method."""
+    return auto.TextRange(textRange=pattern.pattern.RangeFromChild(el.Element))
