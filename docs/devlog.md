@@ -223,3 +223,24 @@
   sentence median 0.48 s, max 0.88 s. A second, 37-sentence run: 0.57 s, 0 gaps.
 - Not covered here: reading live with your own cloned voice (the 0.6B Base model) belongs to #4.
 - Tests: 124.
+
+## Issue #3: speaking styles that change the tone
+- **Measured first** (`spikes/bench/style_matrix.py`: 2 speakers × styles × intensities, 3 takes,
+  acoustic features). The old long English instructions barely moved Serena (dreamy and sexy
+  within take-to-take noise, ~10-15% changes); Ryan followed them much more. The
+  "Subtly…/Strongly…" prefixes changed nothing consistently.
+- **Four wordings compared per style** (`style_variants.py`): long English, short English,
+  Chinese (Qwen's own example format), and Chinese with 特别/非常. Scored by distance from
+  neutral in take-to-take spreads. Chinese "very" won dreamy, sexy and engaging (worst speaker
+  2.1-2.8 → 3.6-4.9); the long English sentence stayed best for serious.
+- **Final check** (`style_final.py`, both speakers, English and French, 3 takes): every style is
+  **clearly different from neutral in all 16 cases** (distance 2.6-6.2).
+- **Intensity doesn't hold up with Qwen:** milder wordings were milder in only 11 of 16 cases.
+  Qwen always uses the strong wording, and the slider is off for Qwen (still used for Kokoro's pace).
+- **Pace with Qwen** (`pace_chinese.py`): works in the Neutral style, Chinese words a bit better
+  (1.32× / 0.87×). With a style it's mostly ignored (0.89-1.10×), and the window says so.
+  A real speed control for Qwen would need time-stretching: follow-up.
+- **Speaker per style** (`style_speakers` setting, Style page): e.g. Ryan for serious, Serena for
+  dreamy; built-in Qwen voices only; your own voice is never overridden.
+- Listening check (`out/bench/style_final/index.html`): the user confirmed the styles sound right and the accents are unaffected.
+- Tests: 125.

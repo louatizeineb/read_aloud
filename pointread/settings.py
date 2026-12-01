@@ -52,6 +52,7 @@ class Settings:
     qwen_python: str = ""               # interpreter of the Qwen environment ("" = find it)
     qwen_idle_minutes: float = 10       # stop the Qwen engine after this long idle (0 = never)
     kokoro_idle_minutes: float = 0      # same for Kokoro (0 = keep it loaded: instant reading)
+    style_speakers: dict = field(default_factory=dict)   # style -> "qwen:<speaker>" (Qwen built-in voices)
 
     # -- persistence ----------------------------------------------------------
     @classmethod
@@ -128,6 +129,9 @@ class Settings:
         if not isinstance(self.qwen_voice, str) or not re.fullmatch(r"(qwen|my):.{1,40}", self.qwen_voice):
             self.qwen_voice = d.qwen_voice
         self.qwen_python = str(self.qwen_python or "")
+        ss = self.style_speakers if isinstance(self.style_speakers, dict) else {}
+        self.style_speakers = {k: v for k, v in ss.items()
+                               if k in STYLES and isinstance(v, str) and re.fullmatch(r"qwen:\w{1,30}", v)}
         for k in ("qwen_idle_minutes", "kokoro_idle_minutes"):
             try:
                 setattr(self, k, min(240.0, max(0.0, float(getattr(self, k)))))

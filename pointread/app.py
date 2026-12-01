@@ -581,6 +581,15 @@ class App:
         self._save_settings()
         self._preview("en", force_custom=True)
 
+    def set_style_speaker(self, style: str, voice: str):
+        """voice: "qwen:<speaker>" for this style, or "" to use the normal Qwen voice."""
+        if voice:
+            self.settings.style_speakers[style] = voice
+        else:
+            self.settings.style_speakers.pop(style, None)
+        self._save_settings()
+        self.preview("en")
+
     def set_hotkey(self, hotkey):
         self.settings.hotkey = hotkey
         self._save_settings()

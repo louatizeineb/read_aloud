@@ -244,8 +244,9 @@ class VoicePage:
             self.pace_note.setText("Your own voice reads at the pace of your recording: this slider has no "
                                    "effect on it.")
         else:
-            self.pace_note.setText("With Qwen, pace is approximate: it asks the voice to speak slower or faster "
-                                   "(about 0.9× to 1.35× its natural length), in steps.")
+            self.pace_note.setText("With Qwen, pace is approximate and works in the Neutral style only (about "
+                                   "0.87× to 1.32× the natural length, in steps): with a speaking style, the style "
+                                   "sets the pace.")
         self.pace_note.setVisible(bool(self.pace_note.text()))
         self.qwen_card.setVisible(qwen)
         self.engine_note.setText(
@@ -303,9 +304,17 @@ class StylePage:
             self.group.addButton(b)
             self.buttons[key] = b
             grid.addWidget(b, i // 2, i % 2)
-            b.clicked.connect(lambda _=False, k=key: app.set_setting("style", k))
+            b.clicked.connect(lambda _=False, k=key: (app.set_setting("style", k), self.refresh()))
         cl.addLayout(grid)
         lay.addWidget(c)
+
+        self.speaker_card, cl = card("Voice for this style", "Qwen only: a different built-in speaker for each "
+                                                             "style, e.g. Ryan for serious, Serena for dreamy.")
+        self.style_speaker = QComboBox(minimumWidth=260)
+        cl.addLayout(row(self.style_speaker))
+        lay.addWidget(self.speaker_card)
+        self.style_speaker.activated.connect(
+            lambda: app.set_style_speaker(app.settings.style, self.style_speaker.currentData()))
 
         c, cl = card("Intensity", "How strongly the style shows.")
         self.intensity = QSlider(Qt.Orientation.Horizontal, minimum=0, maximum=100, singleStep=5, pageStep=10)
@@ -338,9 +347,21 @@ class StylePage:
     def refresh(self):
         st = self.win.app.settings
         self.buttons[st.style].setChecked(True)
+        builtin = st.engine == "qwen" and st.qwen_voice.startswith("qwen:")
+        self.speaker_card.setVisible(builtin)
+        self.style_speaker.blockSignals(True)
+        self.style_speaker.clear()
+        self.style_speaker.addItem(f"Same as my Qwen voice ({voice_label(st.qwen_voice)})", "")
+        for spk in QWEN_SPEAKERS:
+            self.style_speaker.addItem(voice_label("qwen:" + spk), "qwen:" + spk)
+        self.style_speaker.setCurrentIndex(max(0, self.style_speaker.findData(st.style_speakers.get(st.style, ""))))
+        self.style_speaker.blockSignals(False)
+        title = STYLE_INFO[st.style][0]
+        self.speaker_card.findChild(QLabel, "cardTitle").setText(f"Voice for “{title}”")
         self.intensity.blockSignals(True)
         self.intensity.setValue(int(st.style_intensity * 100))
         self.intensity.blockSignals(False)
+        self.intensity.setEnabled(st.engine != "qwen")
         self.custom.setText(st.custom_style)
         if st.engine == "kokoro":
             self.note.setText("With Kokoro, styles only change the pace (dreamy and sexy are slower, engaging a "
@@ -350,7 +371,8 @@ class StylePage:
             self.note.setText("With your own voice, the style comes from how you read your recording: record a "
                               "clip in this style on the My voice page and it will be used.")
         else:
-            self.note.setText("")
+            self.note.setText("With Qwen, each style has one strength (the one that measured clearly audible): "
+                              "the intensity slider applies to Kokoro only." if st.style != "neutral" else "")
         self.note.setVisible(bool(self.note.text()))
 
 

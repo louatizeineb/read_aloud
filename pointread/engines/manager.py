@@ -92,9 +92,12 @@ class EngineManager:
         st = self.settings
         if self.name == "qwen":
             v = voice or st.qwen_voice
+            if not voice and v.startswith("qwen:") and st.style_speakers.get(st.style):
+                v = st.style_speakers[st.style]          # a speaker chosen for this style
             req = {"text": text, "lang": lang, "voice": v, "style": st.style}
             if not v.startswith("my:"):         # built-in speakers follow written instructions
-                parts = (instruction(st.style, st.style_intensity, st.custom_style), pace_words(st.speed))
+                # always the strongest wording: Qwen's milder wordings aren't reliably milder (issue #3)
+                parts = (instruction(st.style, 1.0, st.custom_style), pace_words(st.speed))
                 req["instruct"] = " ".join(p for p in parts if p)
             return req
         v = voice or (st.voice_en if lang == "en" else st.voice_fr)
