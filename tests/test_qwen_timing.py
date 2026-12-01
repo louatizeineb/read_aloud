@@ -32,6 +32,7 @@ def make_player():
     p.sr, p.paused, p._lock = 1000, False, threading.Lock()
     p._queue, p._current, p._events = collections.deque(), None, collections.deque()
     p.expect_more, p.gaps, p.gap_s, p._in_gap = False, 0, 0.0, False
+    p.rebuffer_s = 0.0
     p.Clip = Clip
     return p
 
@@ -54,6 +55,32 @@ def test_gaps_are_counted_only_while_a_reading_expects_more_audio():
     p.paused = True
     p._callback(out, 100, None, None)           # paused: never a gap
     assert p.gaps == 2
+
+
+def test_after_a_gap_playback_waits_for_enough_audio():
+    p = make_player()
+    p.rebuffer_s = 0.3                          # 300 samples at this test's 1000 Hz
+    out = np.zeros((100, 1), np.float32)
+    p.expect_more = True
+    p._queue.append(p.Clip(np.ones(100, np.float32)))
+    p._callback(out, 100, None, None)           # the first clip plays at once: no rebuffer at the start
+    assert out[:, 0].sum() == 100
+    p._callback(out, 100, None, None)           # starved: a gap
+    assert p.gaps == 1
+    p._queue.append(p.Clip(np.ones(100, np.float32)))
+    p._callback(out, 100, None, None)           # only 0.1 s queued: keep waiting, same gap
+    assert out[:, 0].sum() == 0 and p.gaps == 1
+    p._queue.append(p.Clip(np.ones(200, np.float32)))
+    p._callback(out, 100, None, None)           # 0.3 s queued: play again
+    assert out[:, 0].sum() == 100 and p.gaps == 1
+    p._callback(out, 100, None, None)
+    p._callback(out, 100, None, None)           # 300 samples played without a new gap
+    assert p.gaps == 1
+    p._callback(out, 100, None, None)           # starved again
+    p._queue.append(p.Clip(np.ones(50, np.float32)))
+    p.expect_more = False                       # the reading is complete: play what is left
+    p._callback(out, 100, None, None)
+    assert out[:, 0].sum() == 50
 
 
 def test_refine_spans_updates_queued_chunks_in_place():

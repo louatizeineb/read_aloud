@@ -56,3 +56,15 @@ def test_style_and_window_settings(tmp_path):
     assert (s.style, s.style_intensity, s.engine) == ("dreamy", 1.0, "kokoro")
     assert s.custom_style == "like a bedtime story" and s.voice_en == "my:Zoé"
     assert s.show_window_at_start is True
+
+
+def test_old_ten_minute_qwen_idle_becomes_thirty(tmp_path):
+    import json
+    from pointread.settings import Settings
+    p = tmp_path / "settings.json"
+    p.write_text(json.dumps({"qwen_idle_minutes": 10.0}), encoding="utf-8")   # a file from before version 2
+    assert Settings.load(p).qwen_idle_minutes == 30
+    p.write_text(json.dumps({"qwen_idle_minutes": 5.0}), encoding="utf-8")    # a value someone chose is kept
+    assert Settings.load(p).qwen_idle_minutes == 5
+    p.write_text(json.dumps({"qwen_idle_minutes": 10.0, "version": 2}), encoding="utf-8")
+    assert Settings.load(p).qwen_idle_minutes == 10                           # chosen after the migration

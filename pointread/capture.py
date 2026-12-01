@@ -53,6 +53,8 @@ class Target:
     _cursor_off: int = 0
     _marks: list = field(default_factory=list, repr=False)   # [(offset, degenerate range)] found by search
     corrections: int = 0                                     # positions fixed by checking
+    crlf_units: int = 2          # cursor steps for "\r\n": 2 in most apps, 1 in Chrome's PDF viewer (measured)
+    _crlfs: list | None = field(default=None, repr=False)    # offsets of every "\r\n" in text
 
     def rects(self, start: int, end: int) -> list[Rect]:
         """Screen rectangles of text[start:end], clipped to the visible part of
@@ -72,6 +74,96 @@ class Target:
             log.debug("rects failed: %s", e)
             return []
 
+    def place(self, start: int, end: int) -> tuple[str, list[Rect]]:
+        """Where text[start:end] is relative to the visible area, and its boxes (unclipped):
+        "in", "below", "above", "off" (the app reports no boxes, i.e. scrolled out) or
+        "unknown" (OCR / fallback / minimized / error: nothing to scroll)."""
+        if self.base is None or self.ocr_words is not None or (self.hwnd and _is_minimized(self.hwnd)):
+            return "unknown", []
+        box = self._visible_box()
+        try:
+            raw = _rects(self._locate(start, end))
+        except Exception as e:
+            log.debug("place failed: %s", e)
+            return "unknown", []
+        if box is None:
+            return "unknown", raw
+        if not raw:
+            return "off", raw
+        bl, bt, br, bb = box
+        if max(r[3] for r in raw) > bb + 2:
+            return ("above" if min(r[1] for r in raw) < bt - 2 else "below"), raw
+        if min(r[1] for r in raw) < bt - 2:
+            return "above", raw
+        return "in", raw
+
+    def scroll_to(self, start: int, end: int, where: str) -> bool:
+        """Turn the page towards text[start:end] (it is `where`: "below", "above" or "off").
+
+        Uses the document's ScrollPattern (page down / page up) when it has one: in Chrome,
+        TextRange.ScrollIntoView moves the page but then every text box reads as empty until
+        a real wheel scroll, and it doesn't move at all for text far below (measured,
+        spikes/follow_check.py). Page down keeps the boxes valid and turns the page the way a
+        reader would: the line at the bottom ends up near the top. Apps without a
+        ScrollPattern get ScrollIntoView. Only when the document itself is on screen (not a
+        background tab: Chrome would scroll a page you aren't looking at)."""
+        if self.base is None or self.ocr_words is not None:
+            return False
+        box = self._visible_box()
+        if box is None or not self.is_shown([box]):
+            return False
+        try:
+            side = where if where in ("above", "below") else self._side(start, end)
+            scroller = self._scroller()
+            if scroller is not None and side in ("above", "below"):
+                amount = auto.ScrollAmount.LargeIncrement if side == "below" else auto.ScrollAmount.LargeDecrement
+                scroller.Scroll(auto.ScrollAmount.NoAmount, amount, waitTime=0)
+                log.debug("page %s towards offset %d", "down" if side == "below" else "up", start)
+                return True
+            self._locate(start, min(len(self.text), start + 1)).ScrollIntoView(True, waitTime=0)
+            log.debug("scrolled offset %d into view", start)
+            return True
+        except Exception as e:
+            log.debug("scroll failed: %s", e)
+            return False
+
+    def _side(self, start: int, end: int) -> str | None:
+        """Is text[start:end] above or below the visible text? (For apps that give no
+        boxes for text out of view, like Chrome.)"""
+        try:
+            vis = self.pattern.GetVisibleRanges()
+            if not vis:
+                return None
+            r = self._locate(start, end)
+            S, E = auto.TextPatternRangeEndpoint.Start, auto.TextPatternRangeEndpoint.End
+            # raw COM calls: uiautomation's CompareEndpoints passes its wrapper, not the range
+            if r.textRange.CompareEndpoints(E, vis[0].textRange, S) <= 0:
+                return "above"
+            if r.textRange.CompareEndpoints(S, vis[-1].textRange, E) >= 0:
+                return "below"
+            return None
+        except Exception as e:
+            log.debug("visible-range compare failed: %s", e)
+            return None
+
+    def _scroller(self):
+        """The document (or its nearest ancestor) with a vertical ScrollPattern, or None."""
+        if getattr(self, "_scroll_el", 0) != 0:
+            return self._scroll_el
+        self._scroll_el, c = None, self.owner
+        for _ in range(6):
+            if c is None:
+                break
+            try:
+                sp = c.GetPattern(auto.PatternId.ScrollPattern)
+                if sp and sp.VerticallyScrollable:
+                    self._scroll_el = sp
+                    break
+                c = c.GetParentControl()
+            except Exception:
+                break
+        return self._scroll_el
+
     # -- count, then check -----------------------------------------------------------
     # Positions are found by moving a text cursor N characters, which matches the
     # captured text exactly on a static page (measured in Chrome, spikes/drift_check.py).
@@ -83,20 +175,56 @@ class Target:
     def _locate(self, start: int, end: int):
         cur = self._checked_cursor(start)
         r = cur.Clone()
-        r.MoveEndpointByUnit(auto.TextPatternRangeEndpoint.End, auto.TextUnit.Character, end - start, waitTime=W)
+        r.MoveEndpointByUnit(auto.TextPatternRangeEndpoint.End, auto.TextUnit.Character,
+                             self.units(end) - self.units(start), waitTime=W)
         return r
+
+    # -- characters vs cursor steps ----------------------------------------------------
+    # The captured text and the app's text cursor don't always count the same way: Chrome's
+    # PDF viewer gives a "\r\n" at the end of every visual line but moves over it in ONE
+    # step, so counting characters drifted by one more character on every line (reported
+    # 1 Dec: the highlight ended up a paragraph ahead). How "\r\n" counts is measured once.
+
+    def units(self, off: int) -> int:
+        """Cursor steps from text[0] to text[off]."""
+        if self.crlf_units == 2:
+            return off
+        if self._crlfs is None:
+            self._crlfs = [m.start() for m in re.finditer("\r\n", self.text)]
+        return off - bisect.bisect_left(self._crlfs, off - 1)   # each "\r\n" fully before off: one step less
+
+    def _measure_crlf(self) -> None:
+        """Move the cursor just past the first "\r\n" and see which character is there."""
+        i = self.text.find("\r\n")
+        if i < 0 or i + 3 >= len(self.text):
+            return
+        after = self.text[i + 2:i + 10]
+        try:
+            for steps in (2, 1):
+                c = _collapsed(self.base.Clone())
+                c.Move(auto.TextUnit.Character, i + steps, waitTime=W)
+                probe = c.Clone()
+                probe.MoveEndpointByUnit(auto.TextPatternRangeEndpoint.End, auto.TextUnit.Character, len(after),
+                                         waitTime=W)
+                if (probe.GetText(len(after) + 4) or "").startswith(after[:4]):
+                    self.crlf_units = steps
+                    if steps != 2:
+                        log.info("this app moves over a line break (\\r\\n) in %d step", steps)
+                    return
+        except Exception as e:
+            log.debug("line-break measure failed: %s", e)
 
     def _checked_cursor(self, start: int):
         off, mark = self._mark_before(start)
         cur = mark.Clone()
         if start != off:
-            cur.Move(auto.TextUnit.Character, start - off, waitTime=W)
+            cur.Move(auto.TextUnit.Character, self.units(start) - self.units(off), waitTime=W)
         expect = _probe_key(self.text[start:start + 24])
         if not expect or _text_at(cur, len(expect) + 2).startswith(expect):
             if expect:
                 self._add_mark(start, cur)
             return cur
-        fixed = _relocate(cur, expect)
+        fixed = _relocate(cur, expect, crlf_units=self.crlf_units)
         if fixed is not None:
             self.corrections += 1
             log.debug("highlight position corrected at offset %d", start)
@@ -107,6 +235,7 @@ class Target:
     def _mark_before(self, at: int):
         if not self._marks:
             self._marks = [(0, _collapsed(self.base.Clone()))]
+            self._measure_crlf()
         i = bisect.bisect_right([m[0] for m in self._marks], at) - 1
         return self._marks[max(i, 0)]
 
@@ -185,7 +314,7 @@ def _text_at(cur, n: int) -> str:
     return _probe_key(probe.GetText(n + 8) or "") if n else ""
 
 
-def _relocate(cur, expect: str, reach: int = 400):
+def _relocate(cur, expect: str, reach: int = 400, crlf_units: int = 2):
     """Find `expect` near `cur` and return a cursor at it (the occurrence closest
     to where we expected it), or None."""
     span = cur.Clone()
@@ -197,10 +326,11 @@ def _relocate(cur, expect: str, reach: int = 400):
     while i >= 0:
         hits.append(i)
         i = chunk.find(expect, i + 1)
-    for i in sorted(hits, key=lambda h: abs(h - back)):
+    steps = (lambda i: i) if crlf_units == 2 else (lambda i: i - chunk.count("\r\n", 0, i))
+    for i in sorted(hits, key=lambda h: abs(steps(h) - back)):
         for nudge in (0, -1, 1, -2, 2):   # chunk indices can be off by one around line breaks
             c = cur.Clone()
-            c.Move(auto.TextUnit.Character, i - back + nudge, waitTime=W)
+            c.Move(auto.TextUnit.Character, steps(i) - back + nudge, waitTime=W)
             if _text_at(c, len(expect) + 2).startswith(expect):
                 return c
     return None

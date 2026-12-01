@@ -115,8 +115,12 @@ def blocks_with_kinds(raw: str, regions=None) -> list[tuple[int, int, str]]:
         nxt = raw[a:b].strip()
         gap = raw[blocks[-1][1]:a]
         soft = False
-        if "\n\n" not in gap.replace("\r", "") and not _MARKER.match(raw[a:b]) and not _HARD_END.search(last_line):
-            if last_line.endswith("-") or nxt[:1].islower():
+        marker = _MARKER.match(raw[a:b])
+        dash = bool(marker) and marker.group().strip() in ("–", "—") and raw[a + marker.end():b][:1].islower()
+        if dash:
+            marker = None                      # "Louella didn't answer | — not right away": a wrapped dash
+        if "\n\n" not in gap.replace("\r", "") and not marker and not _HARD_END.search(last_line):
+            if last_line.endswith("-") or nxt[:1].islower() or dash:
                 soft = True   # "exam-|ple", "the harbour and|the keeper"
             elif typical and len(last_line) >= 0.75 * typical and len(last_line.split()) >= 5:
                 soft = True   # a full-width line that runs on into "Maria said…"
@@ -132,12 +136,90 @@ def logical_blocks(raw: str, regions=None) -> list[tuple[int, int]]:
     return [(a, b) for a, b, _ in blocks_with_kinds(raw, regions)]
 
 
+# --- page furniture ---------------------------------------------------------------
+# PDF viewers (and paged documents in general) give the page numbers, running headers and
+# footers as text between the pages: "…kept under the\r\n12/1/26, 4:50 PM Book check\r\n
+# file:///…/book.html 1/17\r\nfloor." (Chrome's PDF viewer, measured 1 Dec). They were read
+# aloud and cut sentences in two at every page break.
+_PAGE_NO = re.compile(r"^\s*(?:(?:page|p\.|seite|página)\s*)?[-–—]?\s*(\d{1,4}|[ivxlc]{1,7})\s*[-–—]?\s*"
+                      r"(?:(?:/|of|sur|de|von)\s*\d{1,4})?\s*$", re.I)
+_SENTENCE_END = re.compile(r"[.!?…\"”’»]\s*$")
+_HEADING_NO = re.compile(r"^(?:chapter|part|book|section|lesson|unit|act|scene|rule|step|exercise|appendix|"
+                         r"chapitre|partie|livre|leçon|acte|scène|étape|exercice|annexe)\s+[\dIVXLC]+\b", re.I)
+
+
+def page_furniture(raw: str) -> list[tuple[int, int]]:
+    """(start, end) of each line of page furniture in `raw`:
+    - a lone page number ("12", "Page 3", "3 of 20", "- 7 -", "xii") in paged text;
+    - a short line repeated far apart (a running header or footer), when its numbers change
+      from one to the next (a page counter) or the text is paged and it isn't a sentence.
+    Paged text: Chrome's PDF line breaks ("\r\r\n"), or two or more page numbers that go up."""
+    lines = [(m.start(), m.end()) for m in re.finditer(r"[^\r\n]+", raw) if raw[m.start():m.end()].strip()]
+    numbers = []
+    for a, b in lines:
+        m = _PAGE_NO.match(raw[a:b])
+        if m and not (m.group(1).isalpha() and m.group(1).lower() in ("i", "v", "x", "l", "c")
+                      and not raw[a:b].strip().lower().startswith(("page", "p."))):
+            numbers.append((a, b, m.group(1)))
+    digits = [int(n) for _, _, n in numbers if n.isdigit()]
+    rising = sum(y > x for x, y in zip(digits, digits[1:]))
+    paged = "\r\r\n" in raw or (len(digits) >= 2 and rising >= max(1, (len(digits) - 1) * 2 // 3))
+    out = [(a, b) for a, b, _ in numbers] if paged else []
+    groups: dict[str, list[tuple[int, int]]] = {}
+    for a, b in lines:
+        line = raw[a:b].strip()
+        if 3 <= len(line) <= 120:
+            groups.setdefault(re.sub(r"\d+", "#", line.lower()), []).append((a, b))
+    for key, spans in groups.items():
+        if len(spans) < 2 or min(y[0] - x[1] for x, y in zip(spans, spans[1:])) < 300:
+            continue                           # once, or repeated close together: content
+        texts = [raw[a:b].strip() for a, b in spans]
+        if _HEADING_NO.match(texts[0]):
+            continue                           # "Chapter 1", "Chapter 2": headings, not a page counter
+        counter = "#" in key and len(set(texts)) > 1
+        # a header without a page number: short, and not a sentence (or the end of one)
+        label = len(texts[0]) <= 60 and not _SENTENCE_END.search(texts[0]) and not re.search(r"[.!?] [A-Z]", texts[0])
+        if counter or (label and (paged or len(spans) >= 3)):
+            out.extend(spans)
+    return sorted(set(out))
+
+
+def mask_page_furniture(raw: str) -> str:
+    """`raw` with page furniture blanked, same length (offsets stay valid for the highlight).
+    The whole gap between the text before and after it becomes one line break, so a sentence
+    cut by a page break is joined back like any wrapped line."""
+    furn = page_furniture(raw)
+    if not furn:
+        return raw
+    is_furn = set(furn)
+    lines = [(m.start(), m.end()) for m in re.finditer(r"[^\r\n]+", raw) if raw[m.start():m.end()].strip()]
+    chars = list(raw)
+    prev_end, k = 0, 0
+    while k < len(lines):
+        if lines[k] not in is_furn:
+            prev_end = lines[k][1]
+            k += 1
+            continue
+        j = k
+        while j < len(lines) and lines[j] in is_furn:
+            j += 1
+        next_start = lines[j][0] if j < len(lines) else len(raw)
+        for i in range(prev_end, next_start):
+            chars[i] = " "
+        if prev_end > 0 and j < len(lines):
+            chars[prev_end] = "\n"
+        k = j
+    return "".join(chars)
+
+
 def split_sentences(raw: str, analyze: bool = True, regions=None) -> list[Sentence]:
     """Split raw text into sentences, breaking at paragraph-like blocks
     (headings, list items, paragraphs; soft line wraps are joined). With
-    `analyze`, also marks headings, list items, clutter and language."""
+    `analyze`, also marks headings, list items, clutter and language.
+    Page furniture (page numbers, running headers and footers) is blanked first."""
+    raw = mask_page_furniture(raw)
     out: list[Sentence] = []
-    items: set[int] = set()
+    items: dict[int, str] = {}              # block -> its list marker ("•", "1.", "a)")
     for bi, (b_start, b_end, bkind) in enumerate(blocks_with_kinds(raw, regions)):
         btext = raw[b_start:b_end]
         if bkind != "text":                  # code block / table (one tick) or interface text (skipped)
@@ -150,7 +232,7 @@ def split_sentences(raw: str, analyze: bool = True, regions=None) -> list[Senten
         marker = _MARKER.match(btext)
         pos = marker.end() if marker else 0   # the bullet itself is neither read nor lit
         if marker:
-            items.add(bi)
+            items[bi] = marker.group().strip()
         for m in _END.finditer(btext, pos):
             end = m.end()
             if _next_is_lower(btext, end):
@@ -226,7 +308,7 @@ def _norm_line(t: str) -> str:
     return re.sub(r"[^\w' -]+", "", t.lower()).strip()
 
 
-def _mark_structure(out: list[Sentence], items: set[int]) -> None:
+def _mark_structure(out: list[Sentence], items: dict[int, str]) -> None:
     blocks: dict[int, list[Sentence]] = {}
     for s in out:
         blocks.setdefault(s.block, []).append(s)
@@ -267,6 +349,10 @@ def _mark_structure(out: list[Sentence], items: set[int]) -> None:
                 s.kind = "item"
             head = blocks[rb][0]
             lang = head.lang if head.lang in _ORDINALS else "en"
+            number = re.match(r"(\d{1,3})[.)]", items[rb])
+            if number:                        # "1. Form the possessive…" is read "1. Form…": the
+                head.prefix = number.group(1) + "."   # author's numbering (rules, steps), not "First,"
+                continue
             if len(run) >= 3 and k == len(run) - 1:
                 word = _FINALLY[lang]
             elif k < len(_ORDINALS[lang]):

@@ -79,6 +79,64 @@ _SYMBOLS = [
     (re.compile(r"<\s?(?=\d)"), "less than "),
     (re.compile(r">\s?(?=\d)"), "more than "),
 ]
+# Written about rather than said: a lone "’s" (grammar books), reference abbreviations
+# ("pp. 3–5", "Fig. 2", "Ch. 4"), math signs, superscripts. Kokoro read "nouns with ’s" as
+# "nouns withs", "pp." as "P P", "Ch." as "C H", and dropped "≠" and "=" (probed 1 Dec).
+_SUPER = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹", "0123456789")
+_AREA_EN = {"km": "kilometer", "m": "meter", "cm": "centimeter", "mm": "millimeter", "ft": "foot", "in": "inch",
+            "mi": "mile"}
+_WRITTEN_EN = [
+    (re.compile(r"(?<![\w’'‘])[‘'’]s[’'](?!\w)"), "apostrophe s"),          # ‘s’
+    (re.compile(r"(?<![\w’'‘])['’]s\b(?!['’])"), "apostrophe s"),          # with ’s
+    (re.compile(r"(?<![\w’'‘])s['’](?![\w’'])"), "s apostrophe"),          # the s’ ending
+    (re.compile(r"\bpp\.\s?(?=[\dIVXivx])"), "pages "),
+    (re.compile(r"(?<![\w.])p\.\s?(?=\d)"), "page "),
+    (re.compile(r"\b[Ff]igs?\.\s?(?=\d)"), lambda m: "figures " if m.group().lower().startswith("figs") else "figure "),
+    (re.compile(r"\b[Cc]haps?\.\s?(?=[\dIVX])"), "chapter "),
+    (re.compile(r"\b[Cc]h\.\s?(?=[\dIVX])"), "chapter "),
+    (re.compile(r"\b[Vv]ol\.\s?(?=[\dIVX])"), "volume "),
+    (re.compile(r"\b[Ee]qs?\.\s?(?=[\d(])"), "equation "),
+    (re.compile(r"\b[Ss]ec\.\s?(?=\d)"), "section "),
+    (re.compile(r"\bapprox\.\s?"), "approximately "),
+    (re.compile(r"\bcf\.\s?"), "compare "),
+    (re.compile(r"\bet al\.?"), "and others"),
+    (re.compile(r"\bJr\."), "Junior"),
+    (re.compile(r"\bSr\.(?=,|\s+[a-z]|\s*$)"), "Senior"),
+    (re.compile(r"\b([A-G])#(?!\w)"), r"\1 sharp"),                         # C#, F#
+    (re.compile(r"#(?=\d)"), "number "),                                     # #1
+    (re.compile(r"\s?≠\s?"), " is not equal to "),
+    (re.compile(r"(?<=[\w)])\s?=\s?(?=[\w(-])"), " equals "),
+    (re.compile(r"(\d+)\s?(km|cm|mm|mi|ft|in|m)²"), lambda m: f"{m.group(1)} square {_AREA_EN[m.group(2)]}"
+                                                              f"{'' if m.group(1) == '1' else ('es' if m.group(2) == 'in' else 's')}"),
+    (re.compile(r"(\d+)\s?(km|cm|mm|ft|in|m)³"), lambda m: f"{m.group(1)} cubic {_AREA_EN[m.group(2)]}"
+                                                           f"{'' if m.group(1) == '1' else ('es' if m.group(2) == 'in' else 's')}"),
+    (re.compile(r"(?:(?<=\d)|(?<=\b[A-Za-z])|(?<=\)))²"), " squared"),                        # x², 10², (a+b)²
+    (re.compile(r"(?:(?<=\d)|(?<=\b[A-Za-z])|(?<=\)))³"), " cubed"),
+    (re.compile(r"(?:(?<=\d)|(?<=\b[A-Za-z])|(?<=\)))([⁴⁵⁶⁷⁸⁹]|[¹²³⁰-⁹]{2,})"), lambda m: " to the power of " + m.group(1).translate(_SUPER)),
+    (re.compile(r"(?<=[A-Za-z]{2})[¹²³⁰-⁹]+"), ""),                            # word¹: a footnote mark
+    (re.compile(r"(\d+\s(?:feet|foot|ft)\s\d+)\sin\b"), r"\1 inches"),
+]
+_WRITTEN_FR = [
+    (re.compile(r"\bpp\.\s?(?=[\dIVXivx])"), "pages "),
+    (re.compile(r"(?<![\w.])p\.\s?(?=\d)"), "page "),
+    (re.compile(r"\b[Ff]ig\.\s?(?=\d)"), "figure "),
+    (re.compile(r"\b[Cc]hap\.\s?(?=[\dIVX])"), "chapitre "),
+    (re.compile(r"\b[Vv]ol\.\s?(?=[\dIVX])"), "volume "),
+    (re.compile(r"\benv\.\s?(?=\d)"), "environ "),
+    (re.compile(r"\bcf\.\s?"), "voir "),
+    (re.compile(r"\b[Nn]°\s?(?=\d)"), "numéro "),
+    (re.compile(r"§\s?"), "paragraphe "),
+    (re.compile(r"\s?≠\s?"), " différent de "),
+    (re.compile(r"(?<=[\w)])\s?=\s?(?=[\w(-])"), " égale "),
+    (re.compile(r"(\d+)\s?(km|cm|mm|m)²"), lambda m: f"{m.group(1)} " + {"km": "kilomètres", "cm": "centimètres",
+                                                                          "mm": "millimètres", "m": "mètres"}[m.group(2)] + " carrés"),
+    (re.compile(r"(?:(?<=\d)|(?<=\b[A-Za-z])|(?<=\)))²"), " au carré"),
+    (re.compile(r"(?:(?<=\d)|(?<=\b[A-Za-z])|(?<=\)))³"), " au cube"),
+    (re.compile(r"(?<=[A-Za-zéèàù]{2})[¹²³⁰-⁹]+"), ""),
+    (re.compile(r"(?<=\d)\s?½"), " et demi"), (re.compile(r"(?<=\d)\s?¼"), " et quart"),
+    (re.compile(r"½"), "un demi"), (re.compile(r"¼"), "un quart"), (re.compile(r"¾"), "trois quarts"),
+]
+
 # Seconds need care: "0.57 s" and "12s" are seconds, "the 1990s" / "80s" are decades.
 _SECONDS = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)(\s?)(s|sec|secs)(?![\w/])")
 _NIX_PATH = re.compile(r"(?<![\w/])(?:~|\.{1,2})?/(?:[\w.-]+/)+(?P<name>[\w.-]+)")
@@ -199,8 +257,25 @@ def _seconds(m: re.Match, one: str = "second", many: str = "seconds") -> str:
     return f"{n} {one if n == '1' else many}"
 
 
+def _uncaps(t: str) -> str:
+    """A line written all in capitals (a heading, a running header) is read as words:
+    "ELEMENTARY RULES OF USAGE", not "Elementary Rules O F Usage"."""
+    letters = [c for c in t if c.isalpha()]
+    words = re.findall(r"[A-Za-zÀ-ÿ]{2,}", t)
+    if len(letters) >= 8 and len(words) >= 2 and sum(c.isupper() for c in letters) / len(letters) > 0.85:
+        low = t.lower().capitalize()
+        # Roman numerals stay numerals: "CHAPTER III" -> "Chapter III" (read "three" later);
+        # a lone "i"/"v" only right after a word like "part", "chapter", "book"
+        low = re.sub(r"\b[ivxlc]{2,}\b", lambda m: m.group().upper(), low)
+        low = re.sub(r"\b(part|chapter|book|volume|section|act|partie|chapitre|livre|tome|acte) ([iv])\b",
+                     lambda m: f"{m.group(1)} {m.group(2).upper()}", low, flags=re.I)
+        return re.sub(r"(?<![\w'’])i(?![\w'’])", "I", low) if " i " in f" {low} " else low
+    return t
+
+
 def common_cleanup(t: str, dot: str = "dot") -> str:
     """Rules shared by English and French: glued inline code, paths, symbols, ranges."""
+    t = _uncaps(t)
     for rx, rep in _GLUED:
         t = rx.sub(rep, t)
     t = _WIN_PATH.sub(lambda m: _path(m, dot), t)
@@ -224,6 +299,8 @@ def normalize_en(t: str) -> str:
     t = _MONTH_DAY.sub(_month_day, t)
     t = _MONTH_ABBR_YEAR.sub(lambda m: _month(m.group(1)) + " ", t)
     t = re.sub(r"\b[A-Z]{5,}\b", _caps_word, t)
+    for rx, rep in _WRITTEN_EN:
+        t = rx.sub(rep, t)
     t = _UNIT_RE.sub(_unit_en, t)
     t = _ROMAN_HEADING.sub(lambda m: _words(roman_to_int(m.group(1))).capitalize() + m.group(2) + " ", t)
     t = _ROMAN_AFTER_KW_EN.sub(lambda m: f"{m.group(1)} {_words(roman_to_int(m.group(2)))}", t)
@@ -311,6 +388,8 @@ def normalize_fr(t: str) -> str:
     t = _NIX_PATH.sub(lambda m: _path(m, "point"), t)
     t = _ranges(t, "à")
     for rx, rep in _SYMBOLS_FR:
+        t = rx.sub(rep, t)
+    for rx, rep in _WRITTEN_FR:
         t = rx.sub(rep, t)
     t = _UNIT_FR_RE.sub(_unit_fr, t)
     t = _SECONDS_FR.sub(lambda m: _seconds(m, "seconde", "secondes"), t)

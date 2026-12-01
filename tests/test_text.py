@@ -1,4 +1,5 @@
 from pointread.text import clean_for_speech, guess_lang, looks_like_code, split_sentences
+import re
 
 
 def texts(raw):
@@ -62,8 +63,8 @@ def test_structure_from_chrome_capture():
         ("Second,", "A cup of flour", "item"),
         ("Finally,", "Some milk", "item"),
         ("", "Steps", "heading"),
-        ("First,", "Mix everything.", "item"),
-        ("Second,", "Cook it slowly.", "item"),
+        ("1.", "Mix everything.", "item"),        # the author's numbers are read as numbers
+        ("2.", "Cook it slowly.", "item"),
         ("", "Enjoy the result.", "text"),
     ]
     assert [s.text for s in sents if s.skip] == ["Share", "Subscribe to our newsletter"]
@@ -202,3 +203,33 @@ def test_code_tables_and_commands_become_blocks_and_reading_goes_on():
     assert line_kind("    x = compute(a, b)") == "code"
     for s in sents:
         assert MIXED[s.start:s.end] == s.text
+
+
+PAGED = ("THE ELEMENTS OF STYLE\r\n12\r\nChapter 1\r\nThe keeper counted the ships every evening and wrote their names in a\r\n"
+         "small blue notebook that he kept under the floor of the lighthouse.\r\n" + "Filler sentence that runs on. " * 12 +
+         "\r\nShe said that the harbour was quiet that night, and the keeper\r\n13\r\nTHE ELEMENTS OF STYLE\r\n"
+         "agreed with her before he went up the stairs.\r\n" + "More filler text goes here. " * 12 +
+         "\r\n14\r\nTHE ELEMENTS OF STYLE\r\nChapter 2\r\nThe end of the book.")
+
+
+def test_page_numbers_and_running_headers_are_skipped_and_sentences_rejoined():
+    sents = [s for s in split_sentences(PAGED) if not s.skip]
+    spoken = " ".join(s.text for s in sents)
+    assert "ELEMENTS" not in spoken and not re.search(r"\b1[234]\b", spoken)
+    joined = next(s for s in sents if s.text.startswith("She said"))
+    assert re.sub(r"\s+", " ", joined.text) == ("She said that the harbour was quiet that night, and the keeper "
+                                                 "agreed with her before he went up the stairs.")
+    assert [s.text for s in sents if s.text.startswith("Chapter")] == ["Chapter 1", "Chapter 2"]
+    for s in sents:                                  # offsets still point into the original text
+        assert re.sub(r"\s+", " ", PAGED[s.start:s.end]).startswith(re.sub(r"\s+", " ", s.text)[:10])
+
+
+def test_a_lone_number_in_ordinary_text_is_kept():
+    raw = "Scores\r\nThe final score was close.\r\n42\r\nThat was the answer to everything."
+    assert "42" in [s.text for s in split_sentences(raw)]
+
+
+def test_a_wrapped_line_starting_with_a_dash_continues_the_sentence():
+    raw = "Louella didn’t answer\r\r\n— not right away — and the wind kept on."
+    sents = split_sentences(raw)
+    assert len(sents) == 1 and sents[0].kind != "item"

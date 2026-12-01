@@ -38,6 +38,10 @@ class Player:
         self.gaps = 0
         self.gap_s = 0.0
         self._in_gap = False
+        # After a gap, wait for this much audio before playing again: when the engine is only
+        # just faster than real time (a busy or throttled GPU), playing each chunk the moment it
+        # arrives turns one pause into a stutter of many short ones.
+        self.rebuffer_s = 0.8
         self._stream = sd.OutputStream(
             samplerate=samplerate, channels=1, dtype="float32",
             blocksize=512, callback=self._callback, latency="low",
@@ -92,6 +96,9 @@ class Player:
         with self._lock:
             while written < frames:
                 if self._current is None:
+                    if self._in_gap and self.expect_more and                             sum(len(c.audio) - c.pos for c in self._queue) < self.rebuffer_s * self.sr:
+                        self.gap_s += (frames - written) / self.sr    # still refilling after a gap
+                        break
                     if not self._queue:
                         if self.expect_more:          # starved mid-reading: a gap
                             if not self._in_gap:

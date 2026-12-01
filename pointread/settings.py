@@ -50,9 +50,10 @@ class Settings:
     show_window_at_start: bool = True
     qwen_voice: str = "qwen:Serena"     # "qwen:<speaker>" or "my:<recording>"
     qwen_python: str = ""               # interpreter of the Qwen environment ("" = find it)
-    qwen_idle_minutes: float = 10       # stop the Qwen engine after this long idle (0 = never)
+    qwen_idle_minutes: float = 30       # stop the Qwen engine after this long idle (0 = never); a reload takes ~16 s
     kokoro_idle_minutes: float = 0      # same for Kokoro (0 = keep it loaded: instant reading)
     style_speakers: dict = field(default_factory=dict)   # style -> "qwen:<speaker>" (Qwen built-in voices)
+    version: int = 2                    # settings format; older files are migrated in load()
 
     # -- persistence ----------------------------------------------------------
     @classmethod
@@ -73,6 +74,9 @@ class Settings:
         if not isinstance(data, dict):
             return s
         known = {f.name for f in fields(cls)}
+        if data.get("version", 1) < 2 and data.get("qwen_idle_minutes") == 10:
+            data["qwen_idle_minutes"] = 30      # the old default: a ~16 s reload every 10 idle minutes was too often
+        data["version"] = cls.version
         for k, v in data.items():
             if k in known:
                 setattr(s, k, v)

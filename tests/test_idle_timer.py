@@ -22,6 +22,6 @@ def test_tick_stops_timer_when_idle():
 def test_tick_keeps_running_while_audio_plays():
     fake = SimpleNamespace(session=None, player=SimpleNamespace(busy=True, poll_events=lambda: []),
                            tick_timer=FakeTimer(), _release_gpu_cache=lambda: None,
-                           _update_word=lambda: None)
+                           _update_word=lambda: None, _pause_if_minimized=lambda: None)
     App.tick(fake)
     assert fake.tick_timer.running is True

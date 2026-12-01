@@ -271,3 +271,73 @@
   (20.5 s → 15.8 s), engine processes run at above-normal priority. `spikes/qwen_stress.py`:
   1.65× real time normally, 1.60× under CPU load, 1.10× under GPU load, 0 gaps each.
 - Tests: 151.
+
+## Qwen: fewer cold starts, steadier playback, slowness warnings (1 Dec)
+- **Where the latency came from:** a cold start (~16 s: process, torch, weights, CUDA graphs)
+  after every 10 idle minutes, and a 45 W laptop GPU with little headroom: Qwen runs at
+  1.4-1.65x real time alone, 1.1x next to a moderate GPU load, 0.76x next to a heavy one.
+  A busy CPU barely matters (1.60x).
+- **Kokoro as a bridge while Qwen loads: measured and dropped.** Kokoro on the CPU takes 12 s
+  to load (about as long as Qwen) and 1.7 GB of RAM to keep on standby. It would only help if
+  kept running all the time, at that cost.
+- **Idle unload 10 → 30 minutes** by default (settings version 2; a saved 10 becomes 30, any
+  other value is kept). 0 still means never.
+- **Rebuffer after a gap:** when playback runs dry mid-reading, it waits for 0.8 s of audio
+  before going on. `spikes/qwen_stress.py` (same chunks, both modes): heavy GPU load
+  166 gaps → 37, same total pause; normal and moderate load 0 gaps either way.
+- **Warnings, once per run:** on battery when a Qwen reading starts; and when Qwen's median
+  speed over recent sentences is under 1.15x *and* pauses have been heard (says why: battery or
+  another GPU app, and suggests Kokoro). Battery state from GetSystemPowerStatus (`power.py`).
+- Tests: 154.
+
+## Highlight that follows the reading (1 Dec)
+- **Reported:** the highlight drifted a little more with every sentence until it was on a
+  paragraph not being read; asked for: scroll by itself at the end of the page, vanish while
+  the user scrolls and come back at the reading, pause when the window is minimized and go on
+  when it's restored.
+- **The drift:** `spikes/book_align.py` (a 30,000-character chapter, every sentence checked).
+  Chrome web page 575/575 right, but **Chrome's PDF viewer 291/356 wrong**: it gives "\r\n" at
+  the end of every visual line yet moves its cursor over it in one step, so each line pushed
+  the highlight one character further. The existing check could only fix ±2 characters.
+  Now each target measures once how its app counts "\r\n" and converts offsets to cursor
+  steps: PDF in Chrome 356/356, Edge PDF 244/244, Chrome page 575/575; 3 ms per sentence
+  (was 81 ms with the corrections).
+- **Following** (`follow.py`, fed by every highlight refresh, now every 0.15 s):
+  - the sentence's box moving without us scrolling (or leaving the view between two looks)
+    = the user scrolling: highlight hidden until the page is still for 0.45 s;
+  - the user stopped with the reading out of view: stay hidden, never pull the page back;
+    follow again as soon as the reading is even partly in view, or after 6 s left alone;
+  - otherwise a sentence running past the bottom turns the page.
+- **How to scroll:** Chrome's `TextRange.ScrollIntoView` moves the page but then reports no
+  boxes for any text until a real wheel scroll (and doesn't move at all for text far below).
+  The document's ScrollPattern page down / page up keeps boxes valid and turns the page like a
+  reader: the bottom line ends near the top. Apps without one get ScrollIntoView. Text Chrome
+  gives no box for is placed above/below with the visible ranges (raw `CompareEndpoints`: the
+  uiautomation wrapper passes the wrong object, like `RangeFromChild`).
+- **Minimized:** reading pauses, and resumes on restore (unless you had paused it yourself).
+- `spikes/follow_check.py` (Chrome): 60/60 sentences highlighted with the page turning by
+  itself, hidden during a wheel scroll and not pulled back, back on return, minimized → no boxes.
+- Tests: 166.
+
+## Page furniture, numbered rules, written forms (1 Dec)
+- **Reported:** page numbers, headers and footers were read; "1. Form the possessive singular
+  of nouns with ’s" was read "First, form … nouns withs".
+- **Page furniture** (`text.page_furniture`, `mask_page_furniture`): what Chrome's PDF viewer
+  really gives (`spikes/book_align.py chrome pdf headers dump`) is the header and footer as
+  lines between two pages' text ("12/1/26, 4:50 PM Book check", "file:///…/book.html 1/17").
+  Blanked (same length, so highlight offsets hold): lone page numbers in paged text ("12",
+  "Page 3", "3 of 20", "- 7 -", "xii"), and short lines repeated far apart whose numbers change
+  (a counter) or, in paged text, that aren't sentences. Paged = Chrome's PDF line breaks
+  ("\r\r\n") or rising page numbers. "Chapter 1/2/3…" are kept. The gap left becomes one line
+  break, so a sentence cut by a page break is joined back.
+- **Wrapped dash:** a PDF line starting with "— not right away" after an unfinished line
+  continues the sentence (it was taken for a bullet list item).
+- **Numbered items** are read with their number ("1. Form…"), not "First, …" (bullets keep
+  First/Second/Finally).
+- **Written forms** (probed with misaki + its espeak fallback, as the app runs it): a lone
+  "’s" → "apostrophe s", "s’" → "s apostrophe" (real possessives untouched); pp./p./Fig./Ch./
+  Vol./Eq./approx./cf./et al./Jr.; ≠ and =; x², 10³, 2⁸; m², ft³; footnote marks (word¹)
+  dropped; C#; #1; "5 ft 2 in". French: p./pp./fig./chap./vol./env./cf./n°/§, ≠, =, ², ½.
+  Lines in capitals are read as words ("ELEMENTARY RULES OF USAGE" had "O F"), Roman numerals kept.
+  Already fine with the fallback: et cetera, Ltd, ½, §, °C, Henry VIII, U.S., Ph.D.
+- Tests: 171.

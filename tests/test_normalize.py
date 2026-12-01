@@ -216,3 +216,24 @@ def test_env_paths_and_glued_inline_code():
 ])
 def test_units_ranges_fr(raw, spoken):
     assert fr(raw) == spoken
+
+
+def test_written_forms_are_read_as_spoken():
+    from pointread.text import clean_for_speech as c
+    assert c("Form the possessive singular of nouns with ’s.") == "Form the possessive singular of nouns with apostrophe s."
+    assert c("the s’ ending") == "the s apostrophe ending"
+    assert c("it’s Charles’s book, the boys’ toys") == "it’s Charles’s book, the boys’ toys"   # real possessives untouched
+    assert c("See pp. 3–5, p. 12, Fig. 2 and Ch. 4.") == "See pages 3 to 5, page 12, figure 2 and chapter 4."
+    assert c("a ≠ b and 3 + 4 = 7") == "a is not equal to b and 3 + 4 equals 7"
+    assert c("x² and 10³ and 2⁸") == "x squared and 10 cubed and 2 to the power of 8"
+    assert c("a 50 m² room, as shown¹ here") == "a 50 square meters room, as shown here"
+    assert c("C# and Rule #1; 5 ft 2 in tall") == "C sharp and Rule number 1; 5 feet 2 inches tall"
+    assert c("the p.m. show, I use it in the box") == "the p.m. show, I use it in the box"
+    assert c("Voir p. 12, fig. 3, n° 5 et § 4.", "fr") == "Voir page 12, figure 3, numéro 5 et paragraphe 4."
+
+
+def test_lines_in_capitals_are_read_as_words():
+    from pointread.text import clean_for_speech as c
+    assert c("ELEMENTARY RULES OF USAGE") == "Elementary rules of usage"
+    assert c("CHAPTER IV THE RETURN") == "Chapter four the return"
+    assert c("NASA and the FBI") == "NASA and the FBI"

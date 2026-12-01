@@ -248,3 +248,10 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+def _browser_fresh(cmd: list[str]) -> list[str]:
+    """The same browser command with a unique page address, so the browser doesn't restore
+    the scroll position a previous run left."""
+    sep = "&" if "?" in cmd[-1] else "?"
+    return cmd[:-1] + [f"{cmd[-1]}{sep}run={int(time.time() * 1000)}"]

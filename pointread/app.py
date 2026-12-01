@@ -31,9 +31,10 @@ from PyQt6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from . import capture, startup
+from . import capture, power, startup
 from .hotkey import CtrlGestures
 from .overlay import Overlay
+from .follow import Follower
 from .player import Player, chime
 from .settings import CUSTOM, Settings, rgba, settings_path
 from .text import clean_for_speech, looks_like_code, pause_after, split_sentences
@@ -46,7 +47,7 @@ COLOR_PRESETS = {  # sentence + word colours, RRGGBBAA
     "Pink": {"sentence": "#FF8CC840", "word": "#F0469666"},
 }
 INSTANCE_KEY = f"PointRead-{os.environ.get('USERNAME', 'user')}"  # one instance per Windows user
-REFRESH_S = 0.25  # how often highlight boxes are re-queried when no word changes
+REFRESH_S = 0.15  # how often highlight boxes are re-queried when no word changes (also spots scrolling)
 LOG_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "PointRead" / "logs"
 log = logging.getLogger("pointread")
 
@@ -148,6 +149,8 @@ class Session:
         self.current = -1
         self.word_span: tuple[int, int] | None = None
         self.last_refresh = 0.0           # monotonic time of the last box re-query
+        self.follower = Follower()        # hide while the user scrolls; scroll when reading runs off
+        self.auto_paused = False          # paused because its window was minimized
         self.done_synth = False
 
 
@@ -169,6 +172,7 @@ class App:
         self.quitting = False
         self.session: Session | None = None
         self._sid = 0
+        self._warned_battery = self._warned_slow = False   # Qwen slowness notices, once per run
         self._hover_busy = False
         self._word_busy = False
         self._holding = False
@@ -327,6 +331,7 @@ class App:
 
     def on_tap(self):
         if self.session:
+            self.session.auto_paused = False      # the user decides now, not the minimize rule
             self.player.set_paused(not self.player.paused)
             log.info("paused" if self.player.paused else "resumed")
 
@@ -373,6 +378,11 @@ class App:
         live = lambda: self._sid == s.sid
         self.player.reset_gaps()
         t_start, sentences_done, failures = time.time(), 0, 0
+        speeds = []                       # Qwen: seconds of audio per second of work, per sentence
+        if self.engines.name == "qwen" and not self._warned_battery and power.on_battery():
+            self._warned_battery = True   # once per run: laptop GPUs slow down a lot on battery
+            self.bridge.call.emit(lambda: self.notify(
+                "PointRead", "On battery: Qwen3-TTS may pause while reading. Plug in, or use Kokoro.", warning=True))
         for i, sent in enumerate(s.sentences):
             while live() and self._queued_ahead(s, i) > 3:
                 time.sleep(0.05)
@@ -395,6 +405,7 @@ class App:
             guessed = None
             tags, pieces = [], []             # each chunk's span list (refined when the sentence is complete)
             t0, offset, first = time.time(), 0.0, True
+            was_ready = self.engines.ready     # a sentence that waited for the engine to load says nothing about speed
             log.info("sentence %d/%d -> %s engine (%s, %d chars)", i + 1, len(s.sentences), self.engines.name,
                      self.engines.state, len(spoken))
             try:
@@ -428,6 +439,9 @@ class App:
                     return
                 continue
             failures = 0
+            if self.engines.name == "qwen" and was_ready and offset > 1.0:
+                speeds.append(offset / max(1e-3, time.time() - t0))
+                self._check_slow(speeds)
             if guessed is not None and pieces and live():
                 # the whole sentence exists now: better timings for the chunks not yet heard
                 refine_spans(tags, sent.text, spoken, np.concatenate(pieces), sr)
@@ -450,6 +464,17 @@ class App:
             log.info("reading finished: %d sentences in %.0f s, %d gap(s) totalling %.2f s",
                      sentences_done, time.time() - t_start, self.player.gaps, self.player.gap_s)
 
+    def _check_slow(self, speeds: list[float]) -> None:
+        """Warn once per run when Qwen can't stay ahead of playback and pauses are being heard."""
+        if self._warned_slow or len(speeds) < 3 or self.player.gaps == 0:
+            return
+        ratio = sorted(speeds[-5:])[len(speeds[-5:]) // 2]
+        if ratio < power.SLOW_RATIO:
+            self._warned_slow = True
+            msg = power.slow_message(ratio, power.on_battery())
+            log.warning("%s (%d gap(s) so far)", msg, self.player.gaps)
+            self.bridge.call.emit(lambda: self.notify("PointRead", msg, warning=True))
+
     def _queued_ahead(self, s: Session, i: int) -> int:
         return i - max(s.current, 0)
 
@@ -468,6 +493,7 @@ class App:
         if self.session is None and not self.player.busy:
             self.tick_timer.stop()       # idle: no wake-ups 33 times a second
             return
+        self._pause_if_minimized()
         if self.session and not self._target_in_front() and (
                 self.overlay.layers["sentence"] or self.overlay.layers["word"]):
             self.overlay.clear("sentence", "word")   # back in front: the next refresh redraws it
@@ -488,6 +514,23 @@ class App:
                 self.overlay.clear("word")
         self._update_word()
 
+    def _pause_if_minimized(self):
+        """Minimizing the window being read pauses the reading; restoring it goes on from there."""
+        s = self.session
+        if not s or not s.target.hwnd:
+            return
+        minimized = capture._is_minimized(s.target.hwnd)
+        if minimized and not s.auto_paused and not self.player.paused:
+            s.auto_paused = True
+            self.player.set_paused(True)
+            self.overlay.clear("sentence", "word")
+            log.info("window minimized: reading paused")
+        elif not minimized and s.auto_paused:
+            s.auto_paused = False
+            self.player.set_paused(False)
+            s.last_refresh = 0.0          # redraw the highlight right away
+            log.info("window restored: reading resumed")
+
     def _update_word(self):
         s = self.session
         pos = self.player.position()
@@ -507,7 +550,14 @@ class App:
         sent = s.sentences[idx]
         self._word_busy = True
 
-        def job(target=s.target, a=sent.start, b=sent.end, span=span):
+        def job(target=s.target, a=sent.start, b=sent.end, span=span, follower=s.follower, idx=idx):
+            where, raw = target.place(a, b)
+            show, scroll = follower.observe(time.monotonic(), idx, raw[0][1] if raw else None, where)
+            if scroll and target.scroll_to(a, b, where):
+                follower.scrolled(time.monotonic())
+                return [], []                 # drawn at the new position on the next refresh
+            if not show:
+                return [], []                 # the user is scrolling, or looking elsewhere
             sentence = target.rects(a, b)
             word = target.rects(a + span[0], a + span[1]) if span else []
             # another tab, or a window covering the text: draw nothing (reading goes on)

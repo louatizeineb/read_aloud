@@ -3,9 +3,11 @@
 Reads ~60 s of text sentence by sentence through the real engine process (like
 the app), simulates playback from the chunk arrival times and counts gaps.
 Scenarios: normal, busy CPU (most cores spinning), busy GPU (another process
-doing GPU work at the same time).
+doing GPU work at the same time), heavy GPU (the same, almost without breaks).
+Each run is played back twice in simulation: chunks played as they arrive, and
+with the player's rebuffer (after a gap, wait for 0.8 s of audio).
 
-    .venv\\Scripts\\python spikes\\qwen_stress.py [normal] [cpu] [gpu]
+    .venv\\Scripts\\python spikes\\qwen_stress.py [normal] [cpu] [gpu] [gpuheavy]
 """
 import multiprocessing as mp
 import os
@@ -33,7 +35,7 @@ end = time.time() + float(sys.argv[1])
 while time.time() < end:
     b = a @ a
     torch.cuda.synchronize()
-    time.sleep(0.004)          # leaves gaps: a moderate load, like a video or a light game
+    time.sleep(float(sys.argv[2]))   # 4 ms: a moderate load, like a video or a light game
 '''
 
 
@@ -50,18 +52,31 @@ def read_all(c):
         for audio, _ in c.stream({"text": text, "lang": "en", "voice": "qwen:Serena", "style": "neutral"}):
             arrivals.append((time.perf_counter() - t0, len(audio) / SR))
         arrivals.append((time.perf_counter() - t0, 0.15))   # the app's pause after a sentence
-    play, gaps, gap_s = arrivals[0][0], 0, 0.0
-    for t, d in arrivals:
-        if t > play + 1e-3:
-            gaps, gap_s = gaps + 1, gap_s + (t - play)
-            play = t
-        play += d
     audio_s = sum(d for _, d in arrivals)
-    return arrivals[0][0], audio_s / (arrivals[-1][0]), gaps, gap_s, audio_s
+    return arrivals, arrivals[0][0], audio_s / (arrivals[-1][0]), audio_s
+
+
+def playback(arrivals, rebuffer=0.0):
+    """Gaps heard: (count, seconds). After a gap, play resumes once `rebuffer` s are queued."""
+    play, gaps, gap_s, i = arrivals[0][0], 0, 0.0, 0
+    while i < len(arrivals):
+        t, d = arrivals[i]
+        if t > play + 1e-3:                       # starved
+            j, have = i, d
+            while have < rebuffer and j + 1 < len(arrivals):
+                j += 1
+                have += arrivals[j][1]
+            gaps, gap_s = gaps + 1, gap_s + (arrivals[j][0] - play)
+            play = arrivals[j][0] + have
+            i = j + 1
+            continue
+        play += d
+        i += 1
+    return gaps, gap_s
 
 
 def main():
-    which = sys.argv[1:] or ["normal", "cpu", "gpu"]
+    which = sys.argv[1:] or ["normal", "cpu", "gpu", "gpuheavy"]
     c = EngineClient("qwen", registry.python_for("qwen"), log_path=Path(tempfile.gettempdir()) / "qwen_stress.log")
     c.start()
     assert c.wait_ready(240), c.error
@@ -73,13 +88,15 @@ def main():
             procs = [mp.Process(target=spin, args=(stop,), daemon=True) for _ in range(max(1, os.cpu_count() - 2))]
             for p in procs:
                 p.start()
-        if sc == "gpu":
-            burner = subprocess.Popen([str(registry.python_for("qwen")), "-c", GPU_BURN, "300"])
+        if sc in ("gpu", "gpuheavy"):
+            burner = subprocess.Popen([str(registry.python_for("qwen")), "-c", GPU_BURN, "300",
+                                       "0.004" if sc == "gpu" else "0.0005"])
             time.sleep(3)
         try:
-            ttfa, speed, gaps, gap_s, audio_s = read_all(c)
-            print(f"{sc:7s} first audio {ttfa:.2f} s | {speed:.2f}x real time | gaps {gaps} ({gap_s:.1f} s) "
-                  f"over {audio_s:.0f} s of audio", flush=True)
+            arrivals, ttfa, speed, audio_s = read_all(c)
+            (g0, s0), (g1, s1) = playback(arrivals), playback(arrivals, 0.8)
+            print(f"{sc:8s} first audio {ttfa:.2f} s | {speed:.2f}x real time | over {audio_s:.0f} s of audio: "
+                  f"gaps as they arrive {g0} ({s0:.1f} s), with rebuffer {g1} ({s1:.1f} s)", flush=True)
         finally:
             stop.set()
             for p in procs:
